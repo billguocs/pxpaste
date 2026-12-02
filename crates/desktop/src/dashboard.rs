@@ -1,0 +1,2100 @@
+use std::collections::HashMap;
+
+use iced::widget::{
+    button, checkbox, column, container, image as iced_image, row, scrollable, slider, text,
+    text_input, Space,
+};
+use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
+use pxpaste_app::ops::DiagnosticsSnapshot;
+use pxpaste_core::ai_tasks::AiTaskKind;
+use pxpaste_core::document::WindowCandidate;
+use pxpaste_core::geometry::RegionHistoryEntry;
+use pxpaste_core::pin::{HistoryEntry, PinContent, PinGroup, PinItem};
+use pxpaste_core::settings::{AppSettings, ExportFormat};
+use pxpaste_core::sync::SyncMergeResult;
+use pxpaste_media::barcode::{BarcodeFormatInfo, DecodedBarcode};
+use pxpaste_media::exporters::{
+    FormulaConversions, StructuredDocument, TableDocument, TranslationDocument,
+};
+use pxpaste_media::pdf::PdfPagePreset;
+use pxpaste_media::recorder::RecordingSegmentManifest;
+use pxpaste_platform::{PermissionState, TtsVoiceInfo};
+
+use crate::i18n::{is_en, tr};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DashboardTab {
+    Overview,
+    Pins,
+    History,
+    Studio,
+    Tools,
+    Settings,
+}
+
+#[derive(Debug, Clone)]
+pub enum DashboardMessage {
+    SelectTab(DashboardTab),
+    Refresh,
+    QuickToggleLanguage,
+    SetLanguage(String),
+    // Overview
+    CaptureRegion,
+    CaptureAndCopy,
+    PinClipboard,
+    RestoreLastClosed,
+    ToggleGroupPins,
+    RequestScreenPermission,
+    // Pins tab
+    SelectGroup(String),
+    NewGroupNameChanged(String),
+    CreateGroup,
+    TogglePinClickThrough(String, bool),
+    CopyPin(String),
+    ClosePin(String),
+    RestorePin(String),
+    DeletePin(String),
+    // History tab
+    PinFromDoc(String),
+    CopyDoc(String),
+    SaveDoc(String),
+    DeleteHistory(String),
+    // Studio tab
+    SelectStudioDoc(String),
+    RunOcr,
+    OcrTextChanged(String),
+    SelectTtsVoice(String),
+    SpeakOcrText,
+    StopSpeaking,
+    ExportTtsWav,
+    ScanBarcodes,
+    CopyText(String),
+    SelectAiKind(AiTaskKind),
+    AiTargetLangChanged(String),
+    RunAiTask,
+    FormulaInputChanged(String),
+    ConvertFormula,
+    PinFormula,
+    PinTranslationBackfill,
+    ExportTable(String),
+    ExportStructuredDoc(String),
+    SelectPreviewFormat(ExportFormat),
+    PreviewQualityChanged(u8),
+    PreviewScaleChanged(u16),
+    RunEncodingPreview,
+    SaveEncodingPreview,
+    SelectPdfPreset(PdfPagePreset),
+    CalcPdfPages,
+    ExportPdf,
+    // Tools tab
+    DelayedCapture(u8),
+    ToggleFloatingDock,
+    StopRecording,
+    PinLiveWindow(u64, String),
+    RecordRegion(String),
+    LoadRecoverableRecording(String),
+    RunScriptAction(String),
+    SyncAccountChanged(String),
+    ExportSyncEnvelope,
+    SyncRemoteChanged(String),
+    MergeSyncRemote,
+    ApplySyncMerged,
+    // Settings tab
+    ScCaptureChanged(String),
+    ScCaptureCopyChanged(String),
+    ScPinClipChanged(String),
+    ScRestoreChanged(String),
+    ScToggleChanged(String),
+    DefaultFormatSelected(ExportFormat),
+    JpegQualityChanged(u8),
+    PinOpacityChanged(u8),
+    RestoreStartupToggled(bool),
+    ArrowNoteToggled(bool),
+    PinSelMenuToggled(bool),
+    GesturesEnabledToggled(bool),
+    GesturesIgnoreChanged(String),
+    AiModeSelected(String),
+    AiUrlChanged(String),
+    AiModelChanged(String),
+    AiKeyChanged(String),
+    SaveSettings,
+}
+
+pub struct DashboardState {
+    pub active_tab: DashboardTab,
+    pub diagnostics: DiagnosticsSnapshot,
+    pub settings: AppSettings,
+    pub groups: Vec<PinGroup>,
+    pub pins: Vec<PinItem>,
+    pub history: Vec<HistoryEntry>,
+    pub history_thumbs: HashMap<String, iced_image::Handle>,
+    pub new_group_name: String,
+    pub toast: Option<String>,
+
+    // Studio state
+    pub selected_doc_id: String,
+    pub ocr_text: String,
+    pub tts_voices: Vec<TtsVoiceInfo>,
+    pub selected_voice: String,
+    pub barcode_formats: Vec<BarcodeFormatInfo>,
+    pub barcodes: Vec<DecodedBarcode>,
+    pub ai_kind: AiTaskKind,
+    pub ai_target_lang: String,
+    pub ai_status: String,
+    pub translation_doc: Option<TranslationDocument>,
+    pub table_doc: Option<TableDocument>,
+    pub structured_doc: Option<StructuredDocument>,
+    pub formula_input: String,
+    pub formula_conv: Option<FormulaConversions>,
+    pub preview_rev: u64,
+    pub preview_format: ExportFormat,
+    pub preview_quality: u8,
+    pub preview_scale: u16,
+    pub preview_bytes: Option<usize>,
+    pub preview_handle: Option<iced_image::Handle>,
+    pub pdf_preset: PdfPagePreset,
+    pub pdf_page_count: Option<usize>,
+
+    // Tools & Sync state
+    pub visible_windows: Vec<WindowCandidate>,
+    pub region_history: Vec<RegionHistoryEntry>,
+    pub recoverable_recs: Vec<RecordingSegmentManifest>,
+    pub recording_active: bool,
+    pub sync_account: String,
+    pub sync_local_json: String,
+    pub sync_remote_json: String,
+    pub sync_merge: Option<SyncMergeResult>,
+
+    // Settings draft text for comma-separated ignored apps
+    pub gestures_ignore_text: String,
+}
+
+impl DashboardState {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        diagnostics: DiagnosticsSnapshot,
+        settings: AppSettings,
+        groups: Vec<PinGroup>,
+        pins: Vec<PinItem>,
+        history: Vec<HistoryEntry>,
+        history_thumbs: HashMap<String, iced_image::Handle>,
+        tts_voices: Vec<TtsVoiceInfo>,
+        barcode_formats: Vec<BarcodeFormatInfo>,
+        visible_windows: Vec<WindowCandidate>,
+        region_history: Vec<RegionHistoryEntry>,
+        recoverable_recs: Vec<RecordingSegmentManifest>,
+        recording_active: bool,
+    ) -> Self {
+        let selected_doc_id = history
+            .first()
+            .map(|h| h.document_id.clone())
+            .unwrap_or_default();
+        let gestures_ignore_text = settings.global_mouse_gestures.ignored_apps.join(", ");
+        Self {
+            active_tab: DashboardTab::Overview,
+            diagnostics,
+            settings,
+            groups,
+            pins,
+            history,
+            history_thumbs,
+            new_group_name: String::new(),
+            toast: None,
+            selected_doc_id,
+            ocr_text: String::new(),
+            tts_voices,
+            selected_voice: String::new(),
+            barcode_formats,
+            barcodes: Vec::new(),
+            ai_kind: AiTaskKind::Translate,
+            ai_target_lang: "en".into(),
+            ai_status: String::new(),
+            translation_doc: None,
+            table_doc: None,
+            structured_doc: None,
+            formula_input: r"\frac{-b \pm \sqrt{b^2 - 4ac}}{2a}".into(),
+            formula_conv: None,
+            preview_rev: 0,
+            preview_format: ExportFormat::Jpeg,
+            preview_quality: 85,
+            preview_scale: 100,
+            preview_bytes: None,
+            preview_handle: None,
+            pdf_preset: PdfPagePreset::A4,
+            pdf_page_count: None,
+            visible_windows,
+            region_history,
+            recoverable_recs,
+            recording_active,
+            sync_account: "user-local".into(),
+            sync_local_json: String::new(),
+            sync_remote_json: String::new(),
+            sync_merge: None,
+            gestures_ignore_text,
+        }
+    }
+}
+
+pub fn view_dashboard(st: &DashboardState) -> Element<'_, DashboardMessage> {
+    let lang = &st.settings.language;
+
+    let sidebar = container(
+        column![
+            row![
+                container(text("Px").size(16).color(Color::WHITE))
+                    .padding([6, 10])
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::from_rgb8(37, 99, 235))),
+                        border: Border {
+                            radius: 8.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                column![
+                    text("PxPaste").size(16).color(Color::WHITE),
+                    text("v0.1.0 · Rust + Iced")
+                        .size(11)
+                        .color(Color::from_rgb8(148, 163, 184)),
+                ]
+                .spacing(2),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            Space::new().height(14),
+            nav_btn(
+                tr(lang, "概览", "Overview"),
+                None,
+                st.active_tab == DashboardTab::Overview,
+                DashboardMessage::SelectTab(DashboardTab::Overview),
+            ),
+            nav_btn(
+                tr(lang, "贴图与分组", "Pins & Groups"),
+                Some(st.diagnostics.active_pin_count),
+                st.active_tab == DashboardTab::Pins,
+                DashboardMessage::SelectTab(DashboardTab::Pins),
+            ),
+            nav_btn(
+                tr(lang, "截图历史", "Capture History"),
+                Some(st.history.len()),
+                st.active_tab == DashboardTab::History,
+                DashboardMessage::SelectTab(DashboardTab::History),
+            ),
+            nav_btn(
+                tr(lang, "OCR 与 AI 工作台", "OCR & AI Studio"),
+                None,
+                st.active_tab == DashboardTab::Studio,
+                DashboardMessage::SelectTab(DashboardTab::Studio),
+            ),
+            nav_btn(
+                tr(lang, "工具与云同步", "Tools & Sync"),
+                None,
+                st.active_tab == DashboardTab::Tools,
+                DashboardMessage::SelectTab(DashboardTab::Tools),
+            ),
+            nav_btn(
+                tr(lang, "设置", "Settings"),
+                None,
+                st.active_tab == DashboardTab::Settings,
+                DashboardMessage::SelectTab(DashboardTab::Settings),
+            ),
+            Space::new().height(Length::Fill),
+            dash_btn(
+                if is_en(lang) {
+                    "🌐 简体中文"
+                } else {
+                    "🌐 English"
+                },
+                false,
+                false,
+                DashboardMessage::QuickToggleLanguage,
+            ),
+            text(tr(
+                lang,
+                "关闭此窗口后 PxPaste 将继续在托盘常驻。",
+                "Closing this window keeps PxPaste running in the tray.",
+            ))
+            .size(11)
+            .color(Color::from_rgb8(148, 163, 184)),
+        ]
+        .spacing(6),
+    )
+    .width(Length::Fixed(220.0))
+    .height(Length::Fill)
+    .padding(14)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgb8(18, 21, 30))),
+        border: Border {
+            color: Color::from_rgba8(148, 163, 184, 0.16),
+            width: 1.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let body: Element<'_, DashboardMessage> = match st.active_tab {
+        DashboardTab::Overview => view_overview(st),
+        DashboardTab::Pins => view_pins(st),
+        DashboardTab::History => view_history(st),
+        DashboardTab::Studio => view_studio(st),
+        DashboardTab::Tools => view_tools(st),
+        DashboardTab::Settings => view_settings(st),
+    };
+
+    let mut content_col = column![].spacing(12).width(Length::Fill);
+    if let Some(ref toast) = st.toast {
+        content_col = content_col.push(
+            container(text(toast.as_str()).size(12.5).color(Color::WHITE))
+                .padding([7, 12])
+                .width(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb8(30, 64, 175))),
+                    border: Border {
+                        radius: 7.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+        );
+    }
+    content_col = content_col.push(body);
+
+    let main_area = container(
+        scrollable(content_col)
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .padding(20)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgb8(13, 16, 23))),
+        ..Default::default()
+    });
+
+    row![sidebar, main_area]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+fn view_overview(st: &DashboardState) -> Element<'_, DashboardMessage> {
+    let lang = &st.settings.language;
+    let d = &st.diagnostics;
+    let sc = &st.settings.shortcuts;
+    let active_group_name = st
+        .groups
+        .iter()
+        .find(|g| g.id == st.settings.active_group_id)
+        .map(|g| g.name.as_str())
+        .unwrap_or("Default");
+
+    let header = row![
+        column![
+            text(tr(lang, "概览与快捷操作", "Overview & Quick Actions"))
+                .size(20)
+                .color(Color::WHITE),
+            text(tr(
+                lang,
+                "原生 Rust + Iced 跨屏冻结截图、源像素标注与桌面贴图。",
+                "Native Rust + Iced multi-monitor capture, source-pixel annotation, and desktop pinning.",
+            ))
+            .size(12.5)
+            .color(Color::from_rgb8(148, 163, 184)),
+        ]
+        .spacing(4),
+        Space::new().width(Length::Fill),
+        dash_btn(
+            tr(lang, "刷新", "Refresh"),
+            false,
+            false,
+            DashboardMessage::Refresh
+        ),
+    ]
+    .align_y(Alignment::Center);
+
+    let actions_card = card(
+        column![
+            text(format!(
+                "{} · {}: {active_group_name}",
+                tr(lang, "快捷操作", "Quick Actions"),
+                tr(lang, "当前分组", "Active Group")
+            ))
+            .size(14)
+            .color(Color::WHITE),
+            row![
+                dash_btn(
+                    format!("{} ({})", tr(lang, "区域截图", "Capture"), sc.capture),
+                    true,
+                    false,
+                    DashboardMessage::CaptureRegion,
+                ),
+                dash_btn(
+                    format!(
+                        "{} ({})",
+                        tr(lang, "截图并复制", "Capture & Copy"),
+                        sc.capture_and_copy
+                    ),
+                    false,
+                    false,
+                    DashboardMessage::CaptureAndCopy,
+                ),
+                dash_btn(
+                    format!(
+                        "{} ({})",
+                        tr(lang, "剪贴板贴图", "Pin Clipboard"),
+                        sc.pin_clipboard
+                    ),
+                    false,
+                    false,
+                    DashboardMessage::PinClipboard,
+                ),
+            ]
+            .spacing(8),
+            row![
+                dash_btn(
+                    format!(
+                        "{} ({})",
+                        tr(lang, "恢复上次关闭", "Restore Last Closed"),
+                        sc.restore_last_closed
+                    ),
+                    false,
+                    false,
+                    DashboardMessage::RestoreLastClosed,
+                ),
+                dash_btn(
+                    format!(
+                        "{} ({})",
+                        tr(lang, "显示 / 隐藏贴图", "Show / Hide Pins"),
+                        sc.toggle_pins_visibility
+                    ),
+                    false,
+                    false,
+                    DashboardMessage::ToggleGroupPins,
+                ),
+            ]
+            .spacing(8),
+        ]
+        .spacing(10),
+    );
+
+    let m = d.last_metrics.as_ref();
+    let stats_row = row![
+        stat_box(
+            tr(lang, "活动贴图", "Active Pins"),
+            d.active_pin_count.to_string(),
+        ),
+        stat_box(
+            tr(lang, "已关闭（可恢复）", "Closed (Recoverable)"),
+            d.closed_pin_count.to_string(),
+        ),
+        stat_box(
+            tr(lang, "上次抓屏耗时", "Snapshot Latency"),
+            m.map(|x| format!("{} ms", x.snapshot_ms))
+                .unwrap_or_else(|| "—".into()),
+        ),
+        stat_box(
+            tr(lang, "首帧可交互耗时", "First Frame Latency"),
+            m.and_then(|x| x.first_frame_ms)
+                .map(|v| format!("{v} ms"))
+                .unwrap_or_else(|| "—".into()),
+        ),
+    ]
+    .spacing(10);
+
+    let mut mon_col = column![text(format!(
+        "{} ({})",
+        tr(lang, "已连接显示器", "Connected Displays"),
+        d.monitors.len()
+    ))
+    .size(14)
+    .color(Color::WHITE)]
+    .spacing(6);
+    for mon in &d.monitors {
+        let primary_tag = if mon.is_primary {
+            format!(" [{}]", tr(lang, "主屏", "Primary"))
+        } else {
+            String::new()
+        };
+        mon_col = mon_col.push(
+            text(format!(
+                "{}{} · {}×{} @ ({}, {}) · {}%",
+                mon.name,
+                primary_tag,
+                mon.physical_width,
+                mon.physical_height,
+                mon.physical_x,
+                mon.physical_y,
+                (mon.scale_factor * 100.0).round() as i32
+            ))
+            .size(12.5)
+            .color(Color::from_rgb8(203, 213, 225)),
+        );
+    }
+
+    let need_perm = matches!(
+        d.permissions.screen_recording,
+        PermissionState::Denied | PermissionState::NotDetermined
+    );
+    let mut runtime_row = row![text(format!(
+        "{}: {} / {}   ·   {}: {:?}   ·   {}: {:?}",
+        tr(lang, "平台", "Platform"),
+        d.platform,
+        d.arch,
+        tr(lang, "录屏权限", "Screen Recording"),
+        d.permissions.screen_recording,
+        tr(lang, "辅助功能", "Accessibility"),
+        d.permissions.accessibility,
+    ))
+    .size(12.5)
+    .color(Color::from_rgb8(203, 213, 225)),]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    if need_perm {
+        runtime_row = runtime_row.push(dash_btn(
+            tr(lang, "申请权限", "Request Permission"),
+            true,
+            false,
+            DashboardMessage::RequestScreenPermission,
+        ));
+    }
+
+    let runtime_card = card(
+        column![
+            text(tr(lang, "运行环境与存储", "Runtime & Storage"))
+                .size(14)
+                .color(Color::WHITE),
+            runtime_row,
+            text(format!(
+                "{}: {} · {}: {}",
+                tr(lang, "数据目录", "Data Dir"),
+                d.data_dir,
+                tr(lang, "启动清理孤立缓存", "Orphan blobs cleaned"),
+                d.orphan_blobs_cleaned
+            ))
+            .size(11.5)
+            .color(Color::from_rgb8(148, 163, 184)),
+        ]
+        .spacing(8),
+    );
+
+    column![header, actions_card, stats_row, card(mon_col), runtime_card]
+        .spacing(14)
+        .into()
+}
+
+fn view_pins(st: &DashboardState) -> Element<'_, DashboardMessage> {
+    let lang = &st.settings.language;
+    let active_gid = &st.settings.active_group_id;
+    let open_pins: Vec<&PinItem> = st
+        .pins
+        .iter()
+        .filter(|p| p.closed_at.is_none() && &p.group_id == active_gid)
+        .collect();
+    let closed_pins: Vec<&PinItem> = st
+        .pins
+        .iter()
+        .filter(|p| p.closed_at.is_some() && &p.group_id == active_gid)
+        .collect();
+
+    let header = row![
+        column![
+            text(tr(lang, "贴图分组与恢复", "Pin Groups & Recovery"))
+                .size(20)
+                .color(Color::WHITE),
+            text(tr(
+                lang,
+                "按分组管理桌面贴图、解锁鼠标穿透或恢复已关闭的贴图。",
+                "Manage desktop pins by group, unlock click-through, or restore closed pins.",
+            ))
+            .size(12.5)
+            .color(Color::from_rgb8(148, 163, 184)),
+        ]
+        .spacing(4),
+        Space::new().width(Length::Fill),
+        dash_btn(
+            tr(lang, "显示 / 隐藏分组", "Show / Hide Group"),
+            false,
+            false,
+            DashboardMessage::ToggleGroupPins,
+        ),
+        dash_btn(
+            tr(lang, "恢复上次关闭", "Restore Last Closed"),
+            true,
+            false,
+            DashboardMessage::RestoreLastClosed,
+        ),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let mut grp_row = row![].spacing(6).align_y(Alignment::Center);
+    for g in &st.groups {
+        let lbl = if g.hidden {
+            format!("{} ({})", g.name, tr(lang, "隐藏", "Hidden"))
+        } else {
+            g.name.clone()
+        };
+        grp_row = grp_row.push(dash_btn(
+            lbl,
+            &g.id == active_gid,
+            false,
+            DashboardMessage::SelectGroup(g.id.clone()),
+        ));
+    }
+    grp_row = grp_row
+        .push(
+            text_input(
+                tr(lang, "新分组名称...", "New group name..."),
+                &st.new_group_name,
+            )
+            .on_input(DashboardMessage::NewGroupNameChanged)
+            .on_submit(DashboardMessage::CreateGroup)
+            .width(Length::Fixed(160.0))
+            .padding([5, 8])
+            .size(12.5),
+        )
+        .push(dash_btn(
+            tr(lang, "+ 新建分组", "+ Add Group"),
+            false,
+            false,
+            DashboardMessage::CreateGroup,
+        ));
+
+    let mut open_col = column![text(format!(
+        "{} ({})",
+        tr(lang, "当前分组活动贴图", "Active Pins in Group"),
+        open_pins.len()
+    ))
+    .size(14)
+    .color(Color::WHITE)]
+    .spacing(8);
+
+    if open_pins.is_empty() {
+        open_col = open_col.push(
+            text(tr(
+                lang,
+                "当前分组暂无活动贴图。",
+                "No active pins in this group.",
+            ))
+            .size(12.5)
+            .color(Color::from_rgb8(148, 163, 184)),
+        );
+    } else {
+        for p in open_pins {
+            let ct_lbl = if p.click_through {
+                tr(lang, "取消穿透", "Disable Click-Through")
+            } else {
+                tr(lang, "鼠标穿透", "Click-Through")
+            };
+            open_col = open_col.push(
+                container(
+                    row![
+                        column![
+                            text(pin_summary(lang, p)).size(13).color(Color::WHITE),
+                            text(format!(
+                                "pos=({}, {}) · zoom={}% · opacity={}%{}",
+                                p.x.round() as i32,
+                                p.y.round() as i32,
+                                (p.zoom * 100.0).round() as i32,
+                                (p.opacity * 100.0).round() as i32,
+                                if p.click_through {
+                                    " · CLICK-THROUGH"
+                                } else {
+                                    ""
+                                }
+                            ))
+                            .size(11.5)
+                            .color(Color::from_rgb8(148, 163, 184)),
+                        ]
+                        .spacing(2),
+                        Space::new().width(Length::Fill),
+                        dash_btn(
+                            ct_lbl,
+                            p.click_through,
+                            false,
+                            DashboardMessage::TogglePinClickThrough(p.id.clone(), !p.click_through),
+                        ),
+                        dash_btn(
+                            tr(lang, "复制", "Copy"),
+                            false,
+                            false,
+                            DashboardMessage::CopyPin(p.id.clone()),
+                        ),
+                        dash_btn(
+                            tr(lang, "关闭", "Close"),
+                            false,
+                            true,
+                            DashboardMessage::ClosePin(p.id.clone()),
+                        ),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding(8)
+                .style(|_| sub_row_style()),
+            );
+        }
+    }
+
+    let mut closed_col = column![text(format!(
+        "{} ({})",
+        tr(lang, "当前分组已关闭贴图", "Closed Pins in Group"),
+        closed_pins.len()
+    ))
+    .size(14)
+    .color(Color::WHITE)]
+    .spacing(8);
+
+    if closed_pins.is_empty() {
+        closed_col = closed_col.push(
+            text(tr(
+                lang,
+                "当前分组暂无可恢复的已关闭贴图。",
+                "No closed pins waiting for recovery.",
+            ))
+            .size(12.5)
+            .color(Color::from_rgb8(148, 163, 184)),
+        );
+    } else {
+        for p in closed_pins {
+            closed_col = closed_col.push(
+                container(
+                    row![
+                        text(pin_summary(lang, p)).size(13).color(Color::WHITE),
+                        Space::new().width(Length::Fill),
+                        dash_btn(
+                            tr(lang, "恢复", "Restore"),
+                            true,
+                            false,
+                            DashboardMessage::RestorePin(p.id.clone()),
+                        ),
+                        dash_btn(
+                            tr(lang, "永久删除", "Delete"),
+                            false,
+                            true,
+                            DashboardMessage::DeletePin(p.id.clone()),
+                        ),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding(8)
+                .style(|_| sub_row_style()),
+            );
+        }
+    }
+
+    column![
+        header,
+        card(
+            column![
+                text(tr(lang, "贴图分组", "Pin Groups"))
+                    .size(14)
+                    .color(Color::WHITE),
+                grp_row
+            ]
+            .spacing(8)
+        ),
+        card(open_col),
+        card(closed_col),
+    ]
+    .spacing(14)
+    .into()
+}
+
+fn view_history(st: &DashboardState) -> Element<'_, DashboardMessage> {
+    let lang = &st.settings.language;
+    let header = row![
+        column![
+            text(tr(lang, "截图历史", "Capture History"))
+                .size(20)
+                .color(Color::WHITE),
+            text(tr(
+                lang,
+                "SQLite 索引与原子文件存储的不可变截图历史。",
+                "Immutable captures backed by SQLite index and atomic blob storage.",
+            ))
+            .size(12.5)
+            .color(Color::from_rgb8(148, 163, 184)),
+        ]
+        .spacing(4),
+        Space::new().width(Length::Fill),
+        dash_btn(
+            tr(lang, "刷新", "Refresh"),
+            false,
+            false,
+            DashboardMessage::Refresh
+        ),
+    ]
+    .align_y(Alignment::Center);
+
+    let mut list = column![].spacing(10);
+    if st.history.is_empty() {
+        list = list.push(card(
+            text(tr(lang, "暂无截图记录。", "No captures recorded yet."))
+                .size(13)
+                .color(Color::from_rgb8(148, 163, 184)),
+        ));
+    } else {
+        for h in &st.history {
+            let thumb: Element<'_, DashboardMessage> =
+                if let Some(handle) = st.history_thumbs.get(&h.document_id) {
+                    iced_image::Image::new(handle.clone())
+                        .width(Length::Fixed(120.0))
+                        .height(Length::Fixed(72.0))
+                        .into()
+                } else {
+                    container(text("IMG").size(11).color(Color::from_rgb8(100, 116, 139)))
+                        .width(Length::Fixed(120.0))
+                        .height(Length::Fixed(72.0))
+                        .center_x(Length::Fixed(120.0))
+                        .center_y(Length::Fixed(72.0))
+                        .style(|_| sub_row_style())
+                        .into()
+                };
+
+            list = list.push(card(
+                row![
+                    thumb,
+                    column![
+                        text(format!("{}×{} px · {}", h.width, h.height, h.action))
+                            .size(13.5)
+                            .color(Color::WHITE),
+                        text(h.created_at.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                            .size(11.5)
+                            .color(Color::from_rgb8(148, 163, 184)),
+                    ]
+                    .spacing(4),
+                    Space::new().width(Length::Fill),
+                    dash_btn(
+                        tr(lang, "贴图", "Pin"),
+                        true,
+                        false,
+                        DashboardMessage::PinFromDoc(h.document_id.clone()),
+                    ),
+                    dash_btn(
+                        tr(lang, "复制", "Copy"),
+                        false,
+                        false,
+                        DashboardMessage::CopyDoc(h.document_id.clone()),
+                    ),
+                    dash_btn(
+                        tr(lang, "保存", "Save"),
+                        false,
+                        false,
+                        DashboardMessage::SaveDoc(h.document_id.clone()),
+                    ),
+                    dash_btn(
+                        "✕",
+                        false,
+                        true,
+                        DashboardMessage::DeleteHistory(h.id.clone()),
+                    ),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            ));
+        }
+    }
+
+    column![header, list].spacing(14).into()
+}
+
+fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
+    let lang = &st.settings.language;
+    let header = column![
+        text(tr(lang, "OCR、条码识别与 AI 工作台", "OCR, Barcode & AI Studio"))
+            .size(20)
+            .color(Color::WHITE),
+        text(tr(
+            lang,
+            "离线 OCR、13 种二维码/工业条码、TTS 语音导出、AI 结构化转换、编码压缩预览与分页 PDF。",
+            "Offline OS OCR, 13-format barcodes, TTS WAV export, AI structured editors, encoding preview, and paginated PDF.",
+        ))
+        .size(12.5)
+        .color(Color::from_rgb8(148, 163, 184)),
+    ]
+    .spacing(4);
+
+    // Document picker pills (most recent 6 captures)
+    let mut doc_row = row![text(tr(lang, "选择截图：", "Document:"))
+        .size(12.5)
+        .color(Color::from_rgb8(203, 213, 225))]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    for h in st.history.iter().take(6) {
+        doc_row = doc_row.push(dash_btn(
+            format!("{}×{}", h.width, h.height),
+            h.document_id == st.selected_doc_id,
+            false,
+            DashboardMessage::SelectStudioDoc(h.document_id.clone()),
+        ));
+    }
+
+    // OCR + TTS Card
+    let mut voice_row = row![
+        dash_btn(
+            tr(lang, "执行离线 OCR", "Run Offline OCR"),
+            true,
+            false,
+            DashboardMessage::RunOcr,
+        ),
+        dash_btn(
+            tr(lang, "朗读", "Speak"),
+            false,
+            false,
+            DashboardMessage::SpeakOcrText,
+        ),
+        dash_btn(
+            tr(lang, "停止", "Stop"),
+            false,
+            false,
+            DashboardMessage::StopSpeaking,
+        ),
+        dash_btn(
+            tr(lang, "导出 WAV", "Save WAV"),
+            false,
+            false,
+            DashboardMessage::ExportTtsWav,
+        ),
+    ]
+    .spacing(6);
+    for v in st.tts_voices.iter().take(3) {
+        voice_row = voice_row.push(dash_btn(
+            v.name.clone(),
+            v.name == st.selected_voice,
+            false,
+            DashboardMessage::SelectTtsVoice(v.name.clone()),
+        ));
+    }
+
+    let ocr_card = card(
+        column![
+            text(tr(
+                lang,
+                "离线 OCR 与文本转语音 (TTS)",
+                "Offline OCR & Text-to-Speech"
+            ))
+            .size(14)
+            .color(Color::WHITE),
+            voice_row,
+            text_input(
+                tr(
+                    lang,
+                    "识别结果将显示在这里（可编辑后复制或导出 WAV）...",
+                    "Recognized text appears here (editable for copy & TTS export)...",
+                ),
+                &st.ocr_text,
+            )
+            .on_input(DashboardMessage::OcrTextChanged)
+            .padding([8, 10])
+            .size(13),
+        ]
+        .spacing(8),
+    );
+
+    // Barcode Scanner Card
+    let mut bc_col = column![row![
+        text(format!(
+            "{} ({} {})",
+            tr(
+                lang,
+                "二维码与工业条码扫描",
+                "QR & Industrial Barcode Scanner"
+            ),
+            st.barcode_formats.len(),
+            tr(lang, "种码制", "formats")
+        ))
+        .size(14)
+        .color(Color::WHITE),
+        Space::new().width(Length::Fill),
+        dash_btn(
+            tr(lang, "扫描条码", "Scan Barcodes"),
+            true,
+            false,
+            DashboardMessage::ScanBarcodes,
+        ),
+    ]
+    .align_y(Alignment::Center),]
+    .spacing(6);
+    if st.barcodes.is_empty() {
+        bc_col = bc_col.push(
+            text(tr(lang, "尚未扫描到条码。", "No barcodes scanned yet."))
+                .size(12)
+                .color(Color::from_rgb8(148, 163, 184)),
+        );
+    } else {
+        for b in &st.barcodes {
+            bc_col = bc_col.push(
+                row![
+                    text(format!("[{}] {}", b.format, b.text))
+                        .size(12.5)
+                        .color(Color::WHITE),
+                    Space::new().width(Length::Fill),
+                    dash_btn(
+                        tr(lang, "复制", "Copy"),
+                        false,
+                        false,
+                        DashboardMessage::CopyText(b.text.clone()),
+                    ),
+                ]
+                .align_y(Alignment::Center),
+            );
+        }
+    }
+
+    // AI Workbench Card
+    let mut ai_col = column![
+        row![
+            text(tr(
+                lang,
+                "AI 翻译、表格、文档与公式工作台",
+                "AI Translation, Table, Document & Formula Workbench"
+            ))
+            .size(14)
+            .color(Color::WHITE),
+            Space::new().width(Length::Fill),
+            text(if st.ai_status.is_empty() {
+                tr(lang, "就绪", "Ready")
+            } else {
+                st.ai_status.as_str()
+            })
+            .size(12)
+            .color(Color::from_rgb8(147, 197, 253)),
+        ]
+        .align_y(Alignment::Center),
+        row![
+            dash_btn(
+                tr(lang, "翻译", "Translate"),
+                st.ai_kind == AiTaskKind::Translate,
+                false,
+                DashboardMessage::SelectAiKind(AiTaskKind::Translate),
+            ),
+            dash_btn(
+                tr(lang, "表格 (XLSX/CSV)", "Table (XLSX/CSV)"),
+                st.ai_kind == AiTaskKind::Table,
+                false,
+                DashboardMessage::SelectAiKind(AiTaskKind::Table),
+            ),
+            dash_btn(
+                tr(lang, "文档 (DOCX/MD/TeX)", "Document (DOCX/MD/TeX)"),
+                st.ai_kind == AiTaskKind::Document,
+                false,
+                DashboardMessage::SelectAiKind(AiTaskKind::Document),
+            ),
+            dash_btn(
+                tr(lang, "公式 (OMML/Typst)", "Formula (OMML/Typst)"),
+                st.ai_kind == AiTaskKind::Formula,
+                false,
+                DashboardMessage::SelectAiKind(AiTaskKind::Formula),
+            ),
+            text_input("en / zh-Hans", &st.ai_target_lang)
+                .on_input(DashboardMessage::AiTargetLangChanged)
+                .width(Length::Fixed(86.0))
+                .padding([4, 8])
+                .size(12),
+            dash_btn(
+                tr(lang, "开始识别", "Run Recognition"),
+                true,
+                false,
+                DashboardMessage::RunAiTask,
+            ),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(8);
+
+    match st.ai_kind {
+        AiTaskKind::Formula => {
+            ai_col = ai_col.push(
+                row![
+                    text_input("LaTeX", &st.formula_input)
+                        .on_input(DashboardMessage::FormulaInputChanged)
+                        .padding([5, 8])
+                        .size(12.5)
+                        .width(Length::Fill),
+                    dash_btn(
+                        tr(lang, "转换", "Convert"),
+                        true,
+                        false,
+                        DashboardMessage::ConvertFormula,
+                    ),
+                    dash_btn(
+                        tr(lang, "公式贴图", "Pin Formula"),
+                        false,
+                        false,
+                        DashboardMessage::PinFormula,
+                    ),
+                ]
+                .spacing(6),
+            );
+            if let Some(ref conv) = st.formula_conv {
+                ai_col = ai_col.push(
+                    text(format!(
+                        "Typst: {}\nAsciiMath: {}\nOMML: {}",
+                        conv.typst,
+                        conv.asciimath,
+                        conv.word_omml.chars().take(120).collect::<String>()
+                    ))
+                    .size(11.5)
+                    .color(Color::from_rgb8(203, 213, 225)),
+                );
+            }
+        }
+        AiTaskKind::Table => {
+            if let Some(ref tbl) = st.table_doc {
+                ai_col = ai_col.push(
+                    row![
+                        text(format!(
+                            "{}×{} ({} cells)",
+                            tbl.rows,
+                            tbl.cols,
+                            tbl.cells.len()
+                        ))
+                        .size(12.5)
+                        .color(Color::from_rgb8(203, 213, 225)),
+                        Space::new().width(Length::Fill),
+                        dash_btn(
+                            "CSV",
+                            false,
+                            false,
+                            DashboardMessage::ExportTable("csv".into()),
+                        ),
+                        dash_btn(
+                            "XLSX",
+                            true,
+                            false,
+                            DashboardMessage::ExportTable("xlsx".into()),
+                        ),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                );
+            }
+        }
+        AiTaskKind::Document => {
+            if let Some(ref doc) = st.structured_doc {
+                ai_col = ai_col.push(
+                    row![
+                        text(format!("{} ({} nodes)", doc.title, doc.nodes.len()))
+                            .size(12.5)
+                            .color(Color::from_rgb8(203, 213, 225)),
+                        Space::new().width(Length::Fill),
+                        dash_btn(
+                            "Markdown",
+                            false,
+                            false,
+                            DashboardMessage::ExportStructuredDoc("markdown".into()),
+                        ),
+                        dash_btn(
+                            "LaTeX",
+                            false,
+                            false,
+                            DashboardMessage::ExportStructuredDoc("latex".into()),
+                        ),
+                        dash_btn(
+                            "DOCX",
+                            true,
+                            false,
+                            DashboardMessage::ExportStructuredDoc("docx".into()),
+                        ),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                );
+            }
+        }
+        AiTaskKind::Translate => {
+            if let Some(ref tr_doc) = st.translation_doc {
+                ai_col = ai_col.push(dash_btn(
+                    tr(lang, "原地译文回填贴图", "Pin In-Place Translated Image"),
+                    true,
+                    false,
+                    DashboardMessage::PinTranslationBackfill,
+                ));
+                for b in tr_doc.blocks.iter().take(5) {
+                    ai_col = ai_col.push(
+                        text(format!("{}  ←  {}", b.translated_text, b.source_text))
+                            .size(12)
+                            .color(Color::from_rgb8(203, 213, 225)),
+                    );
+                }
+            }
+        }
+    }
+
+    // Encoding Preview & Paginated PDF row
+    let mut enc_col = column![
+        text(tr(lang, "保存前编码压缩实时预览", "Live Encoding Preview"))
+            .size(14)
+            .color(Color::WHITE),
+        row![
+            dash_btn(
+                "PNG",
+                st.preview_format == ExportFormat::Png,
+                false,
+                DashboardMessage::SelectPreviewFormat(ExportFormat::Png),
+            ),
+            dash_btn(
+                "JPEG",
+                st.preview_format == ExportFormat::Jpeg,
+                false,
+                DashboardMessage::SelectPreviewFormat(ExportFormat::Jpeg),
+            ),
+            dash_btn(
+                "WebP",
+                st.preview_format == ExportFormat::Webp,
+                false,
+                DashboardMessage::SelectPreviewFormat(ExportFormat::Webp),
+            ),
+            dash_btn(
+                tr(lang, "预览", "Preview"),
+                true,
+                false,
+                DashboardMessage::RunEncodingPreview,
+            ),
+            dash_btn(
+                tr(lang, "精确保存", "Save Exact"),
+                false,
+                false,
+                DashboardMessage::SaveEncodingPreview,
+            ),
+        ]
+        .spacing(5),
+        row![
+            text(format!("Q:{}", st.preview_quality))
+                .size(11.5)
+                .color(Color::from_rgb8(148, 163, 184)),
+            slider(
+                30..=100,
+                st.preview_quality,
+                DashboardMessage::PreviewQualityChanged
+            )
+            .width(Length::Fixed(100.0)),
+            text(format!("{}%", st.preview_scale))
+                .size(11.5)
+                .color(Color::from_rgb8(148, 163, 184)),
+            slider(
+                25..=150,
+                st.preview_scale,
+                DashboardMessage::PreviewScaleChanged
+            )
+            .width(Length::Fixed(100.0)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        text(
+            st.preview_bytes
+                .map(|b| format!("{:.1} KB (rev #{})", b as f64 / 1024.0, st.preview_rev))
+                .unwrap_or_else(|| tr(
+                    lang,
+                    "点击预览查看精确体积",
+                    "Click Preview for exact size"
+                )
+                .into()),
+        )
+        .size(12)
+        .color(Color::from_rgb8(148, 163, 184)),
+    ]
+    .spacing(6);
+    if let Some(ref handle) = st.preview_handle {
+        enc_col = enc_col.push(
+            iced_image::Image::new(handle.clone())
+                .width(Length::Fill)
+                .height(Length::Fixed(120.0)),
+        );
+    }
+
+    let pdf_col = column![
+        text(tr(lang, "长图分页导出 PDF", "Paginated PDF Export"))
+            .size(14)
+            .color(Color::WHITE),
+        row![
+            dash_btn(
+                "A4",
+                st.pdf_preset == PdfPagePreset::A4,
+                false,
+                DashboardMessage::SelectPdfPreset(PdfPagePreset::A4),
+            ),
+            dash_btn(
+                "Letter",
+                st.pdf_preset == PdfPagePreset::Letter,
+                false,
+                DashboardMessage::SelectPdfPreset(PdfPagePreset::Letter),
+            ),
+            dash_btn(
+                tr(lang, "单页自适应", "Fit Image"),
+                st.pdf_preset == PdfPagePreset::FitImage,
+                false,
+                DashboardMessage::SelectPdfPreset(PdfPagePreset::FitImage),
+            ),
+        ]
+        .spacing(6),
+        row![
+            dash_btn(
+                tr(lang, "计算页数", "Calc Pages"),
+                false,
+                false,
+                DashboardMessage::CalcPdfPages,
+            ),
+            dash_btn(
+                tr(lang, "导出 PDF", "Export PDF"),
+                true,
+                false,
+                DashboardMessage::ExportPdf,
+            ),
+        ]
+        .spacing(6),
+        text(
+            st.pdf_page_count
+                .map(|c| format!("{} {c}", tr(lang, "预计分页数：", "Estimated pages:")))
+                .unwrap_or_else(|| tr(
+                    lang,
+                    "无丢行、无重复行自动切页。",
+                    "Zero dropped or duplicate pixel rows."
+                )
+                .into()),
+        )
+        .size(12)
+        .color(Color::from_rgb8(148, 163, 184)),
+    ]
+    .spacing(8);
+
+    column![
+        header,
+        card(doc_row),
+        ocr_card,
+        card(bc_col),
+        card(ai_col),
+        row![card(enc_col), card(pdf_col),].spacing(12),
+    ]
+    .spacing(14)
+    .into()
+}
+
+fn view_tools(st: &DashboardState) -> Element<'_, DashboardMessage> {
+    let lang = &st.settings.language;
+
+    let mut header = row![
+        column![
+            text(tr(
+                lang,
+                "扩展工具、实时窗口、录屏恢复与云同步",
+                "Tools, Live Windows, Recording Recovery & Sync"
+            ))
+            .size(20)
+            .color(Color::WHITE),
+            text(tr(
+                lang,
+                "延时截图、悬浮工具栏、实时窗口贴图、历史选区、录屏中断恢复与白名单云同步。",
+                "Delayed capture, Floating Dock, Live Window Pins, Region History, Recording Recovery, and Cloud Sync.",
+            ))
+            .size(12.5)
+            .color(Color::from_rgb8(148, 163, 184)),
+        ]
+        .spacing(4),
+        Space::new().width(Length::Fill),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    if st.recording_active {
+        header = header.push(dash_btn(
+            tr(lang, "⏹ 停止录屏", "⏹ Stop Recording"),
+            false,
+            true,
+            DashboardMessage::StopRecording,
+        ));
+    }
+    header = header.push(dash_btn(
+        tr(lang, "刷新", "Refresh"),
+        false,
+        false,
+        DashboardMessage::Refresh,
+    ));
+
+    let quick_card = card(
+        column![
+            text(tr(
+                lang,
+                "延时截图与悬浮工具栏",
+                "Delayed Capture & Floating Dock"
+            ))
+            .size(14)
+            .color(Color::WHITE),
+            row![
+                dash_btn(
+                    tr(lang, "延时截图 (3秒)", "Delayed Capture (3s)"),
+                    true,
+                    false,
+                    DashboardMessage::DelayedCapture(3),
+                ),
+                dash_btn(
+                    tr(lang, "延时截图 (5秒)", "Delayed Capture (5s)"),
+                    false,
+                    false,
+                    DashboardMessage::DelayedCapture(5),
+                ),
+                dash_btn(
+                    if st.settings.show_floating_dock {
+                        tr(lang, "隐藏悬浮工具栏", "Hide Floating Dock")
+                    } else {
+                        tr(lang, "显示悬浮工具栏", "Show Floating Dock")
+                    },
+                    false,
+                    false,
+                    DashboardMessage::ToggleFloatingDock,
+                ),
+            ]
+            .spacing(8),
+        ]
+        .spacing(8),
+    );
+
+    // Live windows
+    let mut win_col = column![text(format!(
+        "{} ({})",
+        tr(
+            lang,
+            "实时窗口贴图 — 可见窗口",
+            "Live Window Pin — Visible Windows"
+        ),
+        st.visible_windows.len()
+    ))
+    .size(14)
+    .color(Color::WHITE)]
+    .spacing(6);
+    for w in st.visible_windows.iter().take(8) {
+        win_col = win_col.push(
+            row![
+                text(format!("{} ({})", w.title, w.process_name))
+                    .size(12.5)
+                    .color(Color::from_rgb8(226, 232, 240)),
+                Space::new().width(Length::Fill),
+                dash_btn(
+                    tr(lang, "实时贴图", "Pin Live"),
+                    true,
+                    false,
+                    DashboardMessage::PinLiveWindow(w.id, w.title.clone()),
+                ),
+            ]
+            .align_y(Alignment::Center),
+        );
+    }
+
+    // Region history + Recoverable recordings
+    let mut reg_col = column![text(tr(lang, "历史选区记录", "Selection Region History"))
+        .size(14)
+        .color(Color::WHITE)]
+    .spacing(6);
+    for r in st.region_history.iter().take(6) {
+        reg_col = reg_col.push(
+            row![
+                text(r.label.as_str())
+                    .size(12)
+                    .color(Color::from_rgb8(203, 213, 225)),
+                Space::new().width(Length::Fill),
+                dash_btn(
+                    tr(lang, "录屏", "Record"),
+                    false,
+                    false,
+                    DashboardMessage::RecordRegion(r.id.clone()),
+                ),
+            ]
+            .align_y(Alignment::Center),
+        );
+    }
+
+    let mut rec_col = column![text(tr(lang, "可恢复录屏列表", "Recoverable Recordings"))
+        .size(14)
+        .color(Color::WHITE)]
+    .spacing(6);
+    if st.recoverable_recs.is_empty() {
+        rec_col = rec_col.push(
+            text(tr(lang, "暂无录屏分段。", "No saved recordings found."))
+                .size(12)
+                .color(Color::from_rgb8(148, 163, 184)),
+        );
+    } else {
+        for m in &st.recoverable_recs {
+            rec_col = rec_col.push(
+                row![
+                    text(format!(
+                        "{} ({}×{}, {}f)",
+                        m.session_id,
+                        m.width,
+                        m.height,
+                        m.frame_files.len()
+                    ))
+                    .size(12)
+                    .color(Color::from_rgb8(203, 213, 225)),
+                    Space::new().width(Length::Fill),
+                    dash_btn(
+                        tr(lang, "打开剪辑", "Open Trim"),
+                        true,
+                        false,
+                        DashboardMessage::LoadRecoverableRecording(m.session_id.clone()),
+                    ),
+                ]
+                .align_y(Alignment::Center),
+            );
+        }
+    }
+
+    // Script actions card (if any configured)
+    let mut script_col = column![text(tr(lang, "自定义脚本动作", "Script Actions"))
+        .size(14)
+        .color(Color::WHITE)]
+    .spacing(6);
+    if st.settings.script_actions.is_empty() {
+        script_col = script_col.push(
+            text(tr(
+                lang,
+                "可在配置文件中声明 script_actions，自动替换 {file} 与 {text}。",
+                "Configure script_actions in settings JSON to run commands with {file} and {text}.",
+            ))
+            .size(12)
+            .color(Color::from_rgb8(148, 163, 184)),
+        );
+    } else {
+        for act in &st.settings.script_actions {
+            script_col = script_col.push(
+                row![
+                    text(format!("{} ({})", act.name, act.command))
+                        .size(12.5)
+                        .color(Color::WHITE),
+                    Space::new().width(Length::Fill),
+                    dash_btn(
+                        tr(lang, "运行", "Run"),
+                        true,
+                        false,
+                        DashboardMessage::RunScriptAction(act.id.clone()),
+                    ),
+                ]
+                .align_y(Alignment::Center),
+            );
+        }
+    }
+
+    // Cloud Sync Whitelist Card
+    let mut sync_col = column![
+        text(tr(
+            lang,
+            "云配置白名单同步与冲突合并",
+            "Cloud Config Sync Whitelist & Merge"
+        ))
+        .size(14)
+        .color(Color::WHITE),
+        row![
+            text_input("account_id", &st.sync_account)
+                .on_input(DashboardMessage::SyncAccountChanged)
+                .width(Length::Fixed(160.0))
+                .padding([5, 8])
+                .size(12),
+            dash_btn(
+                tr(lang, "导出白名单配置", "Export Envelope"),
+                true,
+                false,
+                DashboardMessage::ExportSyncEnvelope,
+            ),
+            dash_btn(
+                tr(lang, "合并远端 JSON", "Merge Remote JSON"),
+                false,
+                false,
+                DashboardMessage::MergeSyncRemote,
+            ),
+        ]
+        .spacing(6),
+        text_input(
+            tr(
+                lang,
+                "粘贴远端同步 JSON 进行三方合并...",
+                "Paste remote sync JSON..."
+            ),
+            &st.sync_remote_json,
+        )
+        .on_input(DashboardMessage::SyncRemoteChanged)
+        .padding([6, 8])
+        .size(12),
+    ]
+    .spacing(8);
+
+    if !st.sync_local_json.is_empty() {
+        sync_col = sync_col.push(
+            text(format!(
+                "{}: {} bytes",
+                tr(
+                    lang,
+                    "已导出白名单配置（自动剔除本地路径与密钥）",
+                    "Exported whitelisted payload"
+                ),
+                st.sync_local_json.len()
+            ))
+            .size(11.5)
+            .color(Color::from_rgb8(147, 197, 253)),
+        );
+    }
+    if let Some(ref res) = st.sync_merge {
+        sync_col = sync_col.push(
+            row![
+                text(format!(
+                    "{}: {} · {}: {}",
+                    tr(lang, "应用字段", "Applied"),
+                    res.applied_remote_fields.len(),
+                    tr(lang, "冲突", "Conflicts"),
+                    res.conflicts.len()
+                ))
+                .size(12)
+                .color(Color::from_rgb8(203, 213, 225)),
+                Space::new().width(Length::Fill),
+                dash_btn(
+                    tr(lang, "应用合并结果", "Apply Merged"),
+                    true,
+                    false,
+                    DashboardMessage::ApplySyncMerged,
+                ),
+            ]
+            .align_y(Alignment::Center),
+        );
+    }
+
+    column![
+        header,
+        quick_card,
+        card(win_col),
+        row![card(reg_col), card(rec_col)].spacing(12),
+        card(script_col),
+        card(sync_col),
+    ]
+    .spacing(14)
+    .into()
+}
+
+fn view_settings(st: &DashboardState) -> Element<'_, DashboardMessage> {
+    let lang = &st.settings.language;
+    let sc = &st.settings.shortcuts;
+
+    let header =
+        column![
+        text(tr(lang, "偏好设置与全局快捷键", "Settings & Global Shortcuts"))
+            .size(20)
+            .color(Color::WHITE),
+        text(tr(
+            lang,
+            "设置保存后立即生效并持久写入本地数据库，热键冲突时自动保留有效绑定。",
+            "Settings apply immediately and persist locally; invalid hotkeys report errors safely.",
+        ))
+        .size(12.5)
+        .color(Color::from_rgb8(148, 163, 184)),
+    ]
+        .spacing(4);
+
+    let lang_card = card(
+        column![
+            text(tr(lang, "界面语言", "Interface Language"))
+                .size(14)
+                .color(Color::WHITE),
+            row![
+                dash_btn(
+                    "简体中文 (zh-CN)",
+                    !is_en(lang),
+                    false,
+                    DashboardMessage::SetLanguage("zh-CN".into()),
+                ),
+                dash_btn(
+                    "English (en-US)",
+                    is_en(lang),
+                    false,
+                    DashboardMessage::SetLanguage("en-US".into()),
+                ),
+            ]
+            .spacing(8),
+        ]
+        .spacing(8),
+    );
+
+    let hotkeys_card = card(
+        column![
+            text(tr(lang, "全局快捷键", "Global Hotkeys"))
+                .size(14)
+                .color(Color::WHITE),
+            labeled_input(
+                tr(lang, "区域截图", "Capture Region"),
+                &sc.capture,
+                DashboardMessage::ScCaptureChanged,
+            ),
+            labeled_input(
+                tr(lang, "截图并复制", "Capture & Copy"),
+                &sc.capture_and_copy,
+                DashboardMessage::ScCaptureCopyChanged,
+            ),
+            labeled_input(
+                tr(lang, "剪贴板贴图", "Pin Clipboard"),
+                &sc.pin_clipboard,
+                DashboardMessage::ScPinClipChanged,
+            ),
+            labeled_input(
+                tr(lang, "恢复上次关闭贴图", "Restore Last Closed"),
+                &sc.restore_last_closed,
+                DashboardMessage::ScRestoreChanged,
+            ),
+            labeled_input(
+                tr(lang, "显示 / 隐藏分组贴图", "Toggle Group Pins"),
+                &sc.toggle_pins_visibility,
+                DashboardMessage::ScToggleChanged,
+            ),
+        ]
+        .spacing(8),
+    );
+
+    let export_card = card(
+        column![
+            text(tr(lang, "导出与贴图偏好", "Export & Pin Preferences"))
+                .size(14)
+                .color(Color::WHITE),
+            row![
+                text(tr(lang, "默认格式：", "Default Format:"))
+                    .size(12.5)
+                    .color(Color::from_rgb8(203, 213, 225)),
+                dash_btn(
+                    "PNG",
+                    st.settings.default_export_format == ExportFormat::Png,
+                    false,
+                    DashboardMessage::DefaultFormatSelected(ExportFormat::Png),
+                ),
+                dash_btn(
+                    "JPEG",
+                    st.settings.default_export_format == ExportFormat::Jpeg,
+                    false,
+                    DashboardMessage::DefaultFormatSelected(ExportFormat::Jpeg),
+                ),
+                dash_btn(
+                    "TIFF",
+                    st.settings.default_export_format == ExportFormat::Tiff,
+                    false,
+                    DashboardMessage::DefaultFormatSelected(ExportFormat::Tiff),
+                ),
+                dash_btn(
+                    "WebP",
+                    st.settings.default_export_format == ExportFormat::Webp,
+                    false,
+                    DashboardMessage::DefaultFormatSelected(ExportFormat::Webp),
+                ),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            row![
+                text(format!(
+                    "{} ({})",
+                    tr(lang, "JPEG 质量", "JPEG Quality"),
+                    st.settings.jpeg_quality
+                ))
+                .size(12.5)
+                .width(Length::Fixed(180.0))
+                .color(Color::from_rgb8(203, 213, 225)),
+                slider(
+                    40..=100,
+                    st.settings.jpeg_quality,
+                    DashboardMessage::JpegQualityChanged
+                ),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            row![
+                text(format!(
+                    "{} ({}%)",
+                    tr(lang, "默认贴图透明度", "Default Pin Opacity"),
+                    (st.settings.default_pin_opacity * 100.0).round() as u8
+                ))
+                .size(12.5)
+                .width(Length::Fixed(180.0))
+                .color(Color::from_rgb8(203, 213, 225)),
+                slider(
+                    30..=100,
+                    (st.settings.default_pin_opacity * 100.0).round() as u8,
+                    DashboardMessage::PinOpacityChanged,
+                ),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            checkbox(st.settings.restore_pins_on_startup)
+                .label(tr(
+                    lang,
+                    "启动时自动恢复上次未关闭贴图",
+                    "Restore Open Pins on Startup",
+                ))
+                .on_toggle(DashboardMessage::RestoreStartupToggled)
+                .text_size(12.5),
+            checkbox(st.settings.arrow_double_click_note)
+                .label(tr(lang, "箭头双击添加文字说明", "Arrow Double-Click Note"))
+                .on_toggle(DashboardMessage::ArrowNoteToggled)
+                .text_size(12.5),
+            checkbox(st.settings.pin_text_selection_menu)
+                .label(tr(
+                    lang,
+                    "贴图划词快捷菜单",
+                    "Pin Text Selection Quick Menu"
+                ))
+                .on_toggle(DashboardMessage::PinSelMenuToggled)
+                .text_size(12.5),
+            checkbox(st.settings.global_mouse_gestures.enabled)
+                .label(tr(lang, "启用全局鼠标手势", "Enable Global Mouse Gestures"))
+                .on_toggle(DashboardMessage::GesturesEnabledToggled)
+                .text_size(12.5),
+            labeled_input(
+                tr(lang, "手势忽略应用", "Gesture Ignored Apps"),
+                &st.gestures_ignore_text,
+                DashboardMessage::GesturesIgnoreChanged,
+            ),
+        ]
+        .spacing(8),
+    );
+
+    let ai_card = card(
+        column![
+            text(tr(
+                lang,
+                "在线 AI 服务配置（可选）",
+                "Online AI Provider (Optional)"
+            ))
+            .size(14)
+            .color(Color::WHITE),
+            row![
+                dash_btn(
+                    tr(lang, "本地离线模式", "Offline Local"),
+                    st.settings.ai_provider.mode != "openai_compatible",
+                    false,
+                    DashboardMessage::AiModeSelected("offline_local".into()),
+                ),
+                dash_btn(
+                    tr(lang, "OpenAI 兼容视觉接口", "OpenAI-Compatible Vision API"),
+                    st.settings.ai_provider.mode == "openai_compatible",
+                    false,
+                    DashboardMessage::AiModeSelected("openai_compatible".into()),
+                ),
+            ]
+            .spacing(8),
+            labeled_input(
+                "Endpoint URL",
+                &st.settings.ai_provider.endpoint_url,
+                DashboardMessage::AiUrlChanged,
+            ),
+            labeled_input(
+                tr(lang, "模型名称", "Model"),
+                &st.settings.ai_provider.model,
+                DashboardMessage::AiModelChanged,
+            ),
+            labeled_input(
+                tr(lang, "API Key（仅本地保存）", "API Key (local only)"),
+                &st.settings.ai_provider.api_key,
+                DashboardMessage::AiKeyChanged,
+            ),
+            row![
+                Space::new().width(Length::Fill),
+                dash_btn(
+                    tr(lang, "保存设置", "Save Settings"),
+                    true,
+                    false,
+                    DashboardMessage::SaveSettings,
+                ),
+            ],
+        ]
+        .spacing(8),
+    );
+
+    column![header, lang_card, hotkeys_card, export_card, ai_card]
+        .spacing(14)
+        .into()
+}
+
+fn pin_summary(lang: &str, p: &PinItem) -> String {
+    match &p.content {
+        PinContent::Image {
+            source_width,
+            source_height,
+            ..
+        } => format!(
+            "{} · {source_width}×{source_height}px",
+            tr(lang, "图片贴图", "Image Pin")
+        ),
+        PinContent::Text { text, .. } => format!(
+            "{} · {}",
+            tr(lang, "文本贴图", "Text Pin"),
+            text.chars().take(40).collect::<String>().replace('\n', " ")
+        ),
+        PinContent::Color { hex, rgb, .. } => {
+            format!("{} · {hex} ({rgb})", tr(lang, "颜色贴图", "Color Pin"))
+        }
+        PinContent::Files { paths } => {
+            format!("{} · {}", tr(lang, "文件贴图", "Files Pin"), paths.len())
+        }
+        PinContent::Formula { latex, .. } => format!(
+            "{} · {}",
+            tr(lang, "公式贴图", "Formula Pin"),
+            latex.chars().take(40).collect::<String>()
+        ),
+        PinContent::LiveWindow { title, .. } => format!(
+            "{} · {}",
+            tr(lang, "实时窗口", "Live Window"),
+            title.chars().take(40).collect::<String>()
+        ),
+        _ => tr(lang, "贴图", "Pin").to_string(),
+    }
+}
+
+fn labeled_input<'a>(
+    label: &'a str,
+    val: &'a str,
+    on_change: impl Fn(String) -> DashboardMessage + 'a,
+) -> Element<'a, DashboardMessage> {
+    row![
+        text(label)
+            .size(12.5)
+            .width(Length::Fixed(180.0))
+            .color(Color::from_rgb8(203, 213, 225)),
+        text_input("", val)
+            .on_input(on_change)
+            .padding([5, 8])
+            .size(12.5)
+            .width(Length::Fill),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn stat_box<'a>(label: &'a str, val: String) -> Element<'a, DashboardMessage> {
+    container(
+        column![
+            text(label)
+                .size(11.5)
+                .color(Color::from_rgb8(148, 163, 184)),
+            text(val).size(20).color(Color::WHITE),
+        ]
+        .spacing(4),
+    )
+    .width(Length::Fill)
+    .padding(12)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgb8(21, 25, 34))),
+        border: Border {
+            color: Color::from_rgba8(148, 163, 184, 0.2),
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
+fn card<'a>(inner: impl Into<Element<'a, DashboardMessage>>) -> Element<'a, DashboardMessage> {
+    container(inner)
+        .width(Length::Fill)
+        .padding(14)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgb8(21, 25, 34))),
+            border: Border {
+                color: Color::from_rgba8(148, 163, 184, 0.2),
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+fn sub_row_style() -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgb8(15, 19, 28))),
+        border: Border {
+            color: Color::from_rgba8(148, 163, 184, 0.16),
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+fn nav_btn<'a>(
+    label: &'a str,
+    badge: Option<usize>,
+    active: bool,
+    msg: DashboardMessage,
+) -> Element<'a, DashboardMessage> {
+    let mut r = row![text(label).size(13)].align_y(Alignment::Center);
+    if let Some(count) = badge {
+        r = r.push(Space::new().width(Length::Fill)).push(
+            text(count.to_string())
+                .size(11.5)
+                .color(Color::from_rgb8(147, 197, 253)),
+        );
+    }
+    button(r)
+        .width(Length::Fill)
+        .padding([8, 10])
+        .on_press(msg)
+        .style(move |_theme: &Theme, status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let bg = if active {
+                Color::from_rgb8(37, 99, 235)
+            } else if hovered {
+                Color::from_rgba8(51, 65, 85, 0.7)
+            } else {
+                Color::TRANSPARENT
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: Color::from_rgb8(248, 250, 252),
+                border: Border {
+                    radius: 7.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
+fn dash_btn<'a>(
+    label: impl Into<String>,
+    primary: bool,
+    danger: bool,
+    msg: DashboardMessage,
+) -> Element<'a, DashboardMessage> {
+    button(text(label.into()).size(12))
+        .padding([6, 11])
+        .on_press(msg)
+        .style(move |_theme: &Theme, status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let bg = if primary {
+                if hovered {
+                    Color::from_rgb8(59, 130, 246)
+                } else {
+                    Color::from_rgb8(37, 99, 235)
+                }
+            } else if danger {
+                if hovered {
+                    Color::from_rgb8(220, 38, 38)
+                } else {
+                    Color::from_rgb8(153, 27, 27)
+                }
+            } else if hovered {
+                Color::from_rgb8(51, 65, 85)
+            } else {
+                Color::from_rgb8(30, 41, 59)
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: Color::from_rgb8(248, 250, 252),
+                border: Border {
+                    color: Color::from_rgba8(148, 163, 184, 0.24),
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            }
+        })
+        .into()
+}

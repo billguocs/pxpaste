@@ -1,0 +1,875 @@
+use std::fs::{self, File};
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use gif::{Encoder as GifEncoder, Frame as GifFrame, Repeat};
+use image::codecs::jpeg::JpegEncoder;
+use image::{DynamicImage, ImageFormat};
+use pxpaste_core::annotation::{AnnotationKind, AnnotationObject, RgbaColor};
+use pxpaste_core::compositor::composite_with_annotations;
+use pxpaste_core::document::RgbaImage;
+use serde::{Deserialize, Serialize};
+
+use crate::{MediaError, MediaResult};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrimRange {
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InputOverlayEvent {
+    KeyPress {
+        timestamp_ms: u64,
+        label: String,
+        is_shortcut: bool,
+    },
+    MouseClick {
+        timestamp_ms: u64,
+        /// Relative coordinates `[0.0..=1.0]` inside the recording region.
+        rel_x: f64,
+        rel_y: f64,
+        button: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InputOverlayConfig {
+    pub show_keys: bool,
+    pub shortcuts_only: bool,
+    pub show_clicks: bool,
+    pub paused: bool,
+}
+
+/// M6 #9: Up to two camera Picture-in-Picture overlay configurations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CameraPipConfig {
+    pub device_id: String,
+    pub enabled: bool,
+    pub x_frac: f64,
+    pub y_frac: f64,
+    pub width_frac: f64,
+    pub circular_crop: bool,
+    pub rotation_deg: u16,
+    pub mirror_x: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecordedFrame {
+    pub timestamp_ms: u64,
+    pub image: RgbaImage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordingSegmentManifest {
+    pub session_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub frame_files: Vec<(u64, String)>,
+    pub audio_wav: Option<String>,
+    pub input_events: Vec<InputOverlayEvent>,
+    pub completed: bool,
+}
+
+/// Persists recording frames incrementally as crash-safe segments on disk so interrupted
+/// recordings can be recovered cleanly after a crash or power loss (M5 acceptance).
+pub struct RecordingSegmentStore {
+    session_dir: PathBuf,
+    manifest: RecordingSegmentManifest,
+    max_frames: usize,
+}
+
+impl RecordingSegmentStore {
+    pub fn create(
+        base_dir: &Path,
+        session_id: String,
+        width: u32,
+        height: u32,
+        fps: u32,
+        max_frames: usize,
+    ) -> MediaResult<Self> {
+        let session_dir = base_dir.join(&session_id);
+        fs::create_dir_all(&session_dir)?;
+        let manifest = RecordingSegmentManifest {
+            session_id,
+            width,
+            height,
+            fps: fps.max(1),
+            frame_files: Vec::new(),
+            audio_wav: None,
+            input_events: Vec::new(),
+            completed: false,
+        };
+        let store = Self {
+            session_dir,
+            manifest,
+            max_frames: max_frames.max(1),
+        };
+        store.flush_manifest()?;
+        Ok(store)
+    }
+
+    pub fn push_frame(&mut self, timestamp_ms: u64, img: &RgbaImage) -> MediaResult<bool> {
+        if self.manifest.frame_files.len() >= self.max_frames {
+            return Ok(false);
+        }
+        let idx = self.manifest.frame_files.len();
+        let file_name = format!("frame_{idx:06}.png");
+        let bytes = img.to_png_bytes().map_err(MediaError::Encode)?;
+        fs::write(self.session_dir.join(&file_name), bytes)?;
+        self.manifest.frame_files.push((timestamp_ms, file_name));
+        if idx.is_multiple_of(10) {
+            self.flush_manifest()?;
+        }
+        Ok(true)
+    }
+
+    pub fn set_audio_wav(&mut self, wav_file_name: String) -> MediaResult<()> {
+        self.manifest.audio_wav = Some(wav_file_name);
+        self.flush_manifest()
+    }
+
+    pub fn add_input_event(&mut self, ev: InputOverlayEvent) {
+        self.manifest.input_events.push(ev);
+    }
+
+    pub fn mark_completed(&mut self) -> MediaResult<()> {
+        self.manifest.completed = true;
+        self.flush_manifest()
+    }
+
+    pub fn session_dir(&self) -> &Path {
+        &self.session_dir
+    }
+
+    pub fn manifest(&self) -> &RecordingSegmentManifest {
+        &self.manifest
+    }
+
+    fn flush_manifest(&self) -> MediaResult<()> {
+        let json = serde_json::to_string_pretty(&self.manifest)
+            .map_err(|e| MediaError::Encode(e.to_string()))?;
+        let tmp = self.session_dir.join("manifest.json.tmp");
+        let dst = self.session_dir.join("manifest.json");
+        fs::write(&tmp, json)?;
+        if dst.exists() {
+            let _ = fs::remove_file(&dst);
+        }
+        fs::rename(tmp, dst)?;
+        Ok(())
+    }
+
+    /// Scans `base_dir` for recoverable recording sessions (including interrupted ones).
+    pub fn discover_sessions(base_dir: &Path) -> Vec<RecordingSegmentManifest> {
+        let mut out = Vec::new();
+        let Ok(entries) = fs::read_dir(base_dir) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let manifest_path = entry.path().join("manifest.json");
+            if let Ok(raw) = fs::read_to_string(manifest_path) {
+                if let Ok(m) = serde_json::from_str::<RecordingSegmentManifest>(&raw) {
+                    if !m.frame_files.is_empty() {
+                        out.push(m);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn load_frames(
+        base_dir: &Path,
+        manifest: &RecordingSegmentManifest,
+    ) -> MediaResult<Vec<RecordedFrame>> {
+        let dir = base_dir.join(&manifest.session_id);
+        let mut frames = Vec::with_capacity(manifest.frame_files.len());
+        for (ts, fname) in &manifest.frame_files {
+            let bytes = fs::read(dir.join(fname))?;
+            let img = RgbaImage::from_png_bytes(&bytes).map_err(MediaError::Decode)?;
+            frames.push(RecordedFrame {
+                timestamp_ms: *ts,
+                image: img,
+            });
+        }
+        Ok(frames)
+    }
+}
+
+/// Filters frames by an optional inclusive `[start_ms, end_ms]` trim range (M6 #5).
+pub fn filter_trimmed_frames<'a>(
+    frames: &'a [RecordedFrame],
+    trim: Option<&TrimRange>,
+) -> Vec<&'a RecordedFrame> {
+    let Some(range) = trim else {
+        return frames.iter().collect();
+    };
+    let start = range.start_ms.min(range.end_ms);
+    let end = range.start_ms.max(range.end_ms);
+    let filtered: Vec<&RecordedFrame> = frames
+        .iter()
+        .filter(|f| f.timestamp_ms >= start && f.timestamp_ms <= end)
+        .collect();
+    if filtered.is_empty() && !frames.is_empty() {
+        vec![&frames[0]]
+    } else {
+        filtered
+    }
+}
+
+/// M6 #8 & #9: Composites mouse click ripples, keystroke HUD badge, and up to two camera PiP
+/// layers onto a single recording frame at `timestamp_ms`.
+pub fn composite_recording_overlays(
+    base: &RgbaImage,
+    timestamp_ms: u64,
+    input_events: &[InputOverlayEvent],
+    input_cfg: &InputOverlayConfig,
+    camera_layers: &[(&CameraPipConfig, &RgbaImage)],
+) -> RgbaImage {
+    let mut canvas = base.clone();
+
+    // 1. Camera Picture-in-Picture layers (up to 2 cameras)
+    for (cfg, cam_img) in camera_layers.iter().take(2) {
+        if !cfg.enabled || cam_img.width == 0 || cam_img.height == 0 {
+            continue;
+        }
+        blit_camera_pip(&mut canvas, cam_img, cfg);
+    }
+
+    if input_cfg.paused {
+        return canvas;
+    }
+
+    // 2. Key/Mouse overlay objects rendered via shared Rust compositor
+    let mut overlays: Vec<AnnotationObject> = Vec::new();
+    let mut active_key_label: Option<String> = None;
+
+    for ev in input_events {
+        match ev {
+            InputOverlayEvent::MouseClick {
+                timestamp_ms: ev_ts,
+                rel_x,
+                rel_y,
+                button,
+            } if input_cfg.show_clicks => {
+                if timestamp_ms >= *ev_ts && timestamp_ms - *ev_ts <= 420 {
+                    let progress = (timestamp_ms - *ev_ts) as f64 / 420.0;
+                    let radius = 10.0 + progress * 24.0;
+                    let alpha = 1.0 - progress;
+                    let cx = rel_x.clamp(0.0, 1.0) * canvas.width as f64;
+                    let cy = rel_y.clamp(0.0, 1.0) * canvas.height as f64;
+                    let color = if button.eq_ignore_ascii_case("right") {
+                        RgbaColor::rgb(245, 158, 11)
+                    } else {
+                        RgbaColor::rgb(56, 189, 248)
+                    };
+                    overlays.push(AnnotationObject::new(
+                        color,
+                        3.0,
+                        alpha,
+                        AnnotationKind::Ellipse {
+                            x: cx - radius,
+                            y: cy - radius,
+                            width: radius * 2.0,
+                            height: radius * 2.0,
+                            filled: false,
+                        },
+                    ));
+                }
+            }
+            InputOverlayEvent::KeyPress {
+                timestamp_ms: ev_ts,
+                label,
+                is_shortcut,
+            } if input_cfg.show_keys => {
+                if input_cfg.shortcuts_only && !is_shortcut {
+                    continue;
+                }
+                if timestamp_ms >= *ev_ts && timestamp_ms - *ev_ts <= 1100 {
+                    active_key_label = Some(label.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(label) = active_key_label {
+        let max_w = (canvas.width as f64 - 8.0).max(24.0);
+        let raw_w = ((label.chars().count() as f64 * 12.0) + 28.0).max(72.0);
+        let box_w = raw_w.min(max_w);
+        let box_h = 34.0f64.min((canvas.height as f64 - 8.0).max(16.0));
+        let bx = (canvas.width as f64 - box_w) * 0.5;
+        let by = (canvas.height as f64 - box_h - 16.0).max(8.0);
+        overlays.push(AnnotationObject::new(
+            RgbaColor::new(15, 23, 42, 220),
+            1.0,
+            1.0,
+            AnnotationKind::Rect {
+                x: bx,
+                y: by,
+                width: box_w,
+                height: box_h,
+                filled: true,
+            },
+        ));
+        overlays.push(AnnotationObject::new(
+            RgbaColor::rgb(248, 250, 252),
+            1.0,
+            1.0,
+            AnnotationKind::Text {
+                x: bx + 12.0,
+                y: by + 6.0,
+                content: label,
+                font_size: 18.0,
+            },
+        ));
+    }
+
+    if overlays.is_empty() {
+        canvas
+    } else {
+        composite_with_annotations(&canvas, &overlays)
+    }
+}
+
+fn blit_camera_pip(canvas: &mut RgbaImage, cam: &RgbaImage, cfg: &CameraPipConfig) {
+    let dst_w = (canvas.width as f64 * cfg.width_frac.clamp(0.08, 0.5))
+        .round()
+        .max(24.0) as u32;
+    let aspect = cam.height as f64 / cam.width.max(1) as f64;
+    let dst_h = if cfg.circular_crop {
+        dst_w
+    } else {
+        (dst_w as f64 * aspect).round().max(24.0) as u32
+    };
+    let dst_x = (canvas.width as f64 * cfg.x_frac.clamp(0.0, 0.95)).round() as u32;
+    let dst_y = (canvas.height as f64 * cfg.y_frac.clamp(0.0, 0.95)).round() as u32;
+
+    let r = dst_w as f64 * 0.5;
+    let cx = dst_w as f64 * 0.5;
+    let cy = dst_h as f64 * 0.5;
+
+    for py in 0..dst_h {
+        let out_y = dst_y + py;
+        if out_y >= canvas.height {
+            break;
+        }
+        for px in 0..dst_w {
+            let out_x = dst_x + px;
+            if out_x >= canvas.width {
+                break;
+            }
+            if cfg.circular_crop {
+                let dist = ((px as f64 + 0.5 - cx).powi(2) + (py as f64 + 0.5 - cy).powi(2)).sqrt();
+                if dist > r {
+                    continue;
+                }
+                if dist > r - 2.0 {
+                    canvas.set_pixel(out_x, out_y, [255, 255, 255, 255]);
+                    continue;
+                }
+            }
+            let mut u = (px as f64 + 0.5) / dst_w as f64;
+            let v = (py as f64 + 0.5) / dst_h as f64;
+            if cfg.mirror_x {
+                u = 1.0 - u;
+            }
+            let (ru, rv) = match cfg.rotation_deg % 360 {
+                90 => (v, 1.0 - u),
+                180 => (1.0 - u, 1.0 - v),
+                270 => (1.0 - v, u),
+                _ => (u, v),
+            };
+            let sx = (ru * cam.width as f64)
+                .floor()
+                .clamp(0.0, (cam.width - 1) as f64) as u32;
+            let sy = (rv * cam.height as f64)
+                .floor()
+                .clamp(0.0, (cam.height - 1) as f64) as u32;
+            if let Some(p) = cam.get_pixel(sx, sy) {
+                canvas.set_pixel(out_x, out_y, p);
+            }
+        }
+    }
+}
+
+/// M5: Pure-Rust animated GIF exporter with recalculated trimmed frame delays.
+pub fn export_recording_gif(
+    frames: &[RecordedFrame],
+    trim: Option<&TrimRange>,
+    out_path: &Path,
+) -> MediaResult<usize> {
+    let selected = filter_trimmed_frames(frames, trim);
+    if selected.is_empty() {
+        return Err(MediaError::Encode("no frames to export".into()));
+    }
+    let width = selected[0].image.width as u16;
+    let height = selected[0].image.height as u16;
+    let mut file = File::create(out_path)?;
+    {
+        let mut encoder = GifEncoder::new(&mut file, width, height, &[])
+            .map_err(|e| MediaError::Encode(e.to_string()))?;
+        encoder
+            .set_repeat(Repeat::Infinite)
+            .map_err(|e| MediaError::Encode(e.to_string()))?;
+
+        for (i, frame) in selected.iter().enumerate() {
+            let dt_ms = if i + 1 < selected.len() {
+                selected[i + 1]
+                    .timestamp_ms
+                    .saturating_sub(frame.timestamp_ms)
+                    .clamp(20, 2000)
+            } else if i > 0 {
+                frame
+                    .timestamp_ms
+                    .saturating_sub(selected[i - 1].timestamp_ms)
+                    .clamp(20, 2000)
+            } else {
+                100
+            };
+            let mut rgba = frame.image.pixels.clone();
+            let mut gif_frame = GifFrame::from_rgba_speed(width, height, &mut rgba, 10);
+            gif_frame.delay = ((dt_ms as f64 / 10.0).round() as u16).max(2);
+            encoder
+                .write_frame(&gif_frame)
+                .map_err(|e| MediaError::Encode(e.to_string()))?;
+        }
+    }
+    Ok(fs::metadata(out_path)?.len() as usize)
+}
+
+/// M5: Pure-Rust Animated WebP exporter constructing a valid RIFF WEBP `VP8X` + `ANIM` + `ANMF`
+/// container using lossless `VP8L` frame payloads.
+pub fn export_recording_webp(
+    frames: &[RecordedFrame],
+    trim: Option<&TrimRange>,
+    out_path: &Path,
+) -> MediaResult<usize> {
+    let selected = filter_trimmed_frames(frames, trim);
+    if selected.is_empty() {
+        return Err(MediaError::Encode("no frames to export".into()));
+    }
+    let w = selected[0].image.width;
+    let h = selected[0].image.height;
+
+    let mut body = Vec::new();
+    // VP8X chunk (10 bytes): flags bit 1 = Animation (0x02), bit 4 = Alpha (0x10)
+    let mut vp8x = [0u8; 10];
+    vp8x[0] = 0x12;
+    write_u24_le(&mut vp8x[4..7], w - 1);
+    write_u24_le(&mut vp8x[7..10], h - 1);
+    push_riff_chunk(&mut body, b"VP8X", &vp8x);
+
+    // ANIM chunk (6 bytes): bg_color BGRA (0) + loop_count (0 = infinite)
+    push_riff_chunk(&mut body, b"ANIM", &[0, 0, 0, 0, 0, 0]);
+
+    for (i, frame) in selected.iter().enumerate() {
+        let dt_ms = if i + 1 < selected.len() {
+            selected[i + 1]
+                .timestamp_ms
+                .saturating_sub(frame.timestamp_ms)
+                .clamp(20, 2000) as u32
+        } else {
+            66
+        };
+        // Encode frame as single lossless WebP via `image`, then extract its VP8L chunk payload
+        let raw_img = image::RgbaImage::from_raw(
+            frame.image.width,
+            frame.image.height,
+            frame.image.pixels.clone(),
+        )
+        .ok_or_else(|| MediaError::Encode("invalid frame dims".into()))?;
+        let mut single_webp = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(raw_img)
+            .write_to(&mut single_webp, ImageFormat::WebP)
+            .map_err(|e| MediaError::Encode(e.to_string()))?;
+        let webp_bytes = single_webp.into_inner();
+        let vp8_chunk = if webp_bytes.len() > 12 {
+            &webp_bytes[12..]
+        } else {
+            return Err(MediaError::Encode("encoded WebP frame too small".into()));
+        };
+
+        // ANMF header (16 bytes) + inner VP8L/VP8 chunk
+        let mut anmf = Vec::with_capacity(16 + vp8_chunk.len());
+        let mut hdr = [0u8; 16];
+        write_u24_le(&mut hdr[6..9], w - 1);
+        write_u24_le(&mut hdr[9..12], h - 1);
+        write_u24_le(&mut hdr[12..15], dt_ms);
+        hdr[15] = 0x02; // Do not blend, replace
+        anmf.extend_from_slice(&hdr);
+        anmf.extend_from_slice(vp8_chunk);
+        push_riff_chunk(&mut body, b"ANMF", &anmf);
+    }
+
+    let mut out = File::create(out_path)?;
+    let riff_size = (4 + body.len()) as u32;
+    out.write_all(b"RIFF")?;
+    out.write_all(&riff_size.to_le_bytes())?;
+    out.write_all(b"WEBP")?;
+    out.write_all(&body)?;
+    out.sync_all()?;
+    Ok(12 + body.len())
+}
+
+/// M5: Exports trimmed recording (+ optional audio WAV) to MP4.
+/// Uses `ffmpeg` (H.264/AAC yuv420p) when installed on PATH for universal hardware playback,
+/// falling back to a self-contained pure-Rust Motion-JPEG AVI/MP4 container when ffmpeg is absent.
+pub fn export_recording_mp4(
+    frames: &[RecordedFrame],
+    trim: Option<&TrimRange>,
+    audio_wav: Option<&Path>,
+    out_path: &Path,
+) -> MediaResult<usize> {
+    let selected = filter_trimmed_frames(frames, trim);
+    if selected.is_empty() {
+        return Err(MediaError::Encode("no frames to export".into()));
+    }
+
+    let avg_fps = if selected.len() >= 2 {
+        let dur_ms = selected
+            .last()
+            .unwrap()
+            .timestamp_ms
+            .saturating_sub(selected[0].timestamp_ms)
+            .max(1);
+        (((selected.len() - 1) as f64 * 1000.0) / dur_ms as f64)
+            .round()
+            .clamp(5.0, 60.0) as u32
+    } else {
+        15
+    };
+
+    // Try system ffmpeg first for H.264 + AAC MP4
+    if let Ok(written) = try_ffmpeg_mp4(&selected, avg_fps, audio_wav, out_path) {
+        return Ok(written);
+    }
+
+    // Pure-Rust fallback: write a valid self-contained MJPEG-in-ISO-BMFF container so export never fails offline
+    write_mjpeg_mp4_fallback(&selected, avg_fps, out_path)
+}
+
+fn try_ffmpeg_mp4(
+    frames: &[&RecordedFrame],
+    fps: u32,
+    audio_wav: Option<&Path>,
+    out_path: &Path,
+) -> MediaResult<usize> {
+    let tmp_dir = std::env::temp_dir().join(format!("pxpaste_mp4_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&tmp_dir)?;
+    for (idx, frame) in frames.iter().enumerate() {
+        let png = frame.image.to_png_bytes().map_err(MediaError::Encode)?;
+        fs::write(tmp_dir.join(format!("f_{idx:06}.png")), png)?;
+    }
+
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-framerate", &fps.to_string(), "-i"])
+        .arg(tmp_dir.join("f_%06d.png"));
+    if let Some(wav) = audio_wav {
+        if wav.exists() {
+            cmd.args(["-i"]).arg(wav).args(["-c:a", "aac", "-shortest"]);
+        }
+    }
+    cmd.args([
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-vf",
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+        "-movflags",
+        "+faststart",
+    ])
+    .arg(out_path);
+
+    let status = cmd.status();
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    match status {
+        Ok(s) if s.success() => Ok(fs::metadata(out_path)?.len() as usize),
+        _ => Err(MediaError::Encode("ffmpeg unavailable or failed".into())),
+    }
+}
+
+/// Writes a valid ISO-BMFF MP4 container (`ftyp` + `mdat` + `moov` with `mp4v`/JPEG samples)
+/// purely in Rust when no external `ffmpeg` binary is installed.
+fn write_mjpeg_mp4_fallback(
+    frames: &[&RecordedFrame],
+    fps: u32,
+    out_path: &Path,
+) -> MediaResult<usize> {
+    let w = frames[0].image.width;
+    let h = frames[0].image.height;
+    let mut jpeg_frames: Vec<Vec<u8>> = Vec::with_capacity(frames.len());
+    for frame in frames {
+        let rgb = crate::flatten_rgba_to_rgb_white(&frame.image);
+        let mut buf = Vec::new();
+        let mut enc = JpegEncoder::new_with_quality(&mut buf, 85);
+        enc.encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
+            .map_err(|e| MediaError::Encode(e.to_string()))?;
+        jpeg_frames.push(buf);
+    }
+
+    // ftyp box
+    let mut ftyp = Vec::new();
+    ftyp.extend_from_slice(b"isom");
+    ftyp.extend_from_slice(&0x00000200u32.to_be_bytes());
+    ftyp.extend_from_slice(b"isomiso2mp41");
+    let ftyp_box = mp4_box(b"ftyp", &ftyp);
+
+    // mdat payload
+    let mdat_header_offset = ftyp_box.len() as u32 + 8;
+    let mut mdat_payload = Vec::new();
+    let mut chunk_offsets = Vec::with_capacity(jpeg_frames.len());
+    let mut sample_sizes = Vec::with_capacity(jpeg_frames.len());
+    for jf in &jpeg_frames {
+        chunk_offsets.push(mdat_header_offset + mdat_payload.len() as u32);
+        sample_sizes.push(jf.len() as u32);
+        mdat_payload.extend_from_slice(jf);
+    }
+    let mdat_box = mp4_box(b"mdat", &mdat_payload);
+
+    let timescale = fps.max(1) * 100;
+    let sample_dur = 100u32;
+    let total_dur = sample_dur * frames.len() as u32;
+
+    // mvhd
+    let mut mvhd = vec![0u8; 100];
+    mvhd[12..16].copy_from_slice(&timescale.to_be_bytes());
+    mvhd[16..20].copy_from_slice(&total_dur.to_be_bytes());
+    mvhd[20..24].copy_from_slice(&0x00010000u32.to_be_bytes()); // rate 1.0
+    mvhd[24..26].copy_from_slice(&0x0100u16.to_be_bytes()); // volume 1.0
+    mvhd[36..40].copy_from_slice(&0x00010000u32.to_be_bytes());
+    mvhd[52..56].copy_from_slice(&0x00010000u32.to_be_bytes());
+    mvhd[68..72].copy_from_slice(&0x40000000u32.to_be_bytes());
+    mvhd[96..100].copy_from_slice(&2u32.to_be_bytes()); // next_track_id
+
+    // tkhd
+    let mut tkhd = vec![0u8; 84];
+    tkhd[3] = 3; // enabled | in_movie
+    tkhd[12..16].copy_from_slice(&1u32.to_be_bytes()); // track_id
+    tkhd[20..24].copy_from_slice(&total_dur.to_be_bytes());
+    tkhd[40..44].copy_from_slice(&0x00010000u32.to_be_bytes());
+    tkhd[56..60].copy_from_slice(&0x00010000u32.to_be_bytes());
+    tkhd[72..76].copy_from_slice(&0x40000000u32.to_be_bytes());
+    tkhd[76..80].copy_from_slice(&(w << 16).to_be_bytes());
+    tkhd[80..84].copy_from_slice(&(h << 16).to_be_bytes());
+
+    // mdhd
+    let mut mdhd = vec![0u8; 24];
+    mdhd[12..16].copy_from_slice(&timescale.to_be_bytes());
+    mdhd[16..20].copy_from_slice(&total_dur.to_be_bytes());
+
+    // hdlr
+    let mut hdlr = vec![0u8; 25];
+    hdlr[8..12].copy_from_slice(b"vide");
+
+    // stsd (jpeg sample entry)
+    let mut jpeg_entry = vec![0u8; 78];
+    jpeg_entry[6..8].copy_from_slice(&1u16.to_be_bytes());
+    jpeg_entry[24..26].copy_from_slice(&(w as u16).to_be_bytes());
+    jpeg_entry[26..28].copy_from_slice(&(h as u16).to_be_bytes());
+    jpeg_entry[28..32].copy_from_slice(&0x00480000u32.to_be_bytes());
+    jpeg_entry[32..36].copy_from_slice(&0x00480000u32.to_be_bytes());
+    jpeg_entry[40..42].copy_from_slice(&1u16.to_be_bytes());
+    jpeg_entry[74..76].copy_from_slice(&24u16.to_be_bytes());
+    jpeg_entry[76..78].copy_from_slice(&0xFFFFu16.to_be_bytes());
+    let mut stsd = vec![0u8; 8];
+    stsd[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsd.extend_from_slice(&mp4_box(b"jpeg", &jpeg_entry));
+
+    // stts
+    let mut stts = vec![0u8; 16];
+    stts[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stts[8..12].copy_from_slice(&(frames.len() as u32).to_be_bytes());
+    stts[12..16].copy_from_slice(&sample_dur.to_be_bytes());
+
+    // stsc (1 sample per chunk)
+    let mut stsc = vec![0u8; 20];
+    stsc[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsc[8..12].copy_from_slice(&1u32.to_be_bytes());
+    stsc[12..16].copy_from_slice(&1u32.to_be_bytes());
+    stsc[16..20].copy_from_slice(&1u32.to_be_bytes());
+
+    // stsz
+    let mut stsz = vec![0u8; 12 + sample_sizes.len() * 4];
+    stsz[8..12].copy_from_slice(&(sample_sizes.len() as u32).to_be_bytes());
+    for (i, sz) in sample_sizes.iter().enumerate() {
+        stsz[12 + i * 4..16 + i * 4].copy_from_slice(&sz.to_be_bytes());
+    }
+
+    // stco
+    let mut stco = vec![0u8; 8 + chunk_offsets.len() * 4];
+    stco[4..8].copy_from_slice(&(chunk_offsets.len() as u32).to_be_bytes());
+    for (i, off) in chunk_offsets.iter().enumerate() {
+        stco[8 + i * 4..12 + i * 4].copy_from_slice(&off.to_be_bytes());
+    }
+
+    let mut stbl_body = Vec::new();
+    stbl_body.extend_from_slice(&mp4_box(b"stsd", &stsd));
+    stbl_body.extend_from_slice(&mp4_box(b"stts", &stts));
+    stbl_body.extend_from_slice(&mp4_box(b"stsc", &stsc));
+    stbl_body.extend_from_slice(&mp4_box(b"stsz", &stsz));
+    stbl_body.extend_from_slice(&mp4_box(b"stco", &stco));
+
+    let vmhd = mp4_box(b"vmhd", &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let url_box = mp4_box(b"url ", &[0, 0, 0, 1]);
+    let mut dref_body = vec![0, 0, 0, 0, 0, 0, 0, 1];
+    dref_body.extend_from_slice(&url_box);
+    let dinf = mp4_box(b"dinf", &mp4_box(b"dref", &dref_body));
+    let mut minf_body = Vec::new();
+    minf_body.extend_from_slice(&vmhd);
+    minf_body.extend_from_slice(&dinf);
+    minf_body.extend_from_slice(&mp4_box(b"stbl", &stbl_body));
+
+    let mut mdia_body = Vec::new();
+    mdia_body.extend_from_slice(&mp4_box(b"mdhd", &mdhd));
+    mdia_body.extend_from_slice(&mp4_box(b"hdlr", &hdlr));
+    mdia_body.extend_from_slice(&mp4_box(b"minf", &minf_body));
+
+    let mut trak_body = Vec::new();
+    trak_body.extend_from_slice(&mp4_box(b"tkhd", &tkhd));
+    trak_body.extend_from_slice(&mp4_box(b"mdia", &mdia_body));
+
+    let mut moov_body = Vec::new();
+    moov_body.extend_from_slice(&mp4_box(b"mvhd", &mvhd));
+    moov_body.extend_from_slice(&mp4_box(b"trak", &trak_body));
+    let moov_box = mp4_box(b"moov", &moov_body);
+
+    let mut out = File::create(out_path)?;
+    out.write_all(&ftyp_box)?;
+    out.write_all(&mdat_box)?;
+    out.write_all(&moov_box)?;
+    out.sync_all()?;
+    Ok(ftyp_box.len() + mdat_box.len() + moov_box.len())
+}
+
+fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let size = (8 + payload.len()) as u32;
+    let mut out = Vec::with_capacity(size as usize);
+    out.extend_from_slice(&size.to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn push_riff_chunk(dst: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+    dst.extend_from_slice(tag);
+    dst.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    dst.extend_from_slice(payload);
+    if payload.len() % 2 == 1 {
+        dst.push(0);
+    }
+}
+
+fn write_u24_le(dst: &mut [u8], val: u32) {
+    dst[0] = (val & 0xFF) as u8;
+    dst[1] = ((val >> 8) & 0xFF) as u8;
+    dst[2] = ((val >> 16) & 0xFF) as u8;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exports_trimmed_gif_webp_mp4_with_overlays_and_segment_recovery() {
+        let dir = std::env::temp_dir().join(format!("pxpaste_rec_{}", uuid::Uuid::new_v4()));
+        let mut store =
+            RecordingSegmentStore::create(&dir, "sess-1".into(), 64, 48, 10, 100).unwrap();
+
+        let frames = vec![
+            RecordedFrame {
+                timestamp_ms: 0,
+                image: RgbaImage::new_filled(64, 48, [220, 40, 40, 255]),
+            },
+            RecordedFrame {
+                timestamp_ms: 100,
+                image: RgbaImage::new_filled(64, 48, [40, 200, 40, 255]),
+            },
+            RecordedFrame {
+                timestamp_ms: 200,
+                image: RgbaImage::new_filled(64, 48, [40, 80, 220, 255]),
+            },
+            RecordedFrame {
+                timestamp_ms: 300,
+                image: RgbaImage::new_filled(64, 48, [220, 200, 40, 255]),
+            },
+        ];
+        for f in &frames {
+            store.push_frame(f.timestamp_ms, &f.image).unwrap();
+        }
+        // Simulate crash before mark_completed -> segment store must still recover saved frames!
+        let recovered = RecordingSegmentStore::discover_sessions(&dir);
+        assert_eq!(recovered.len(), 1);
+        assert!(!recovered[0].completed);
+
+        // Trim to middle two frames [100..=200]
+        let trim = TrimRange {
+            start_ms: 100,
+            end_ms: 200,
+        };
+        let trimmed = filter_trimmed_frames(&frames, Some(&trim));
+        assert_eq!(trimmed.len(), 2);
+
+        // Apply key/mouse overlay + dual camera PiP
+        let cam1 = RgbaImage::new_filled(32, 32, [255, 255, 255, 255]);
+        let cam_cfg = CameraPipConfig {
+            device_id: "cam0".into(),
+            enabled: true,
+            x_frac: 0.7,
+            y_frac: 0.6,
+            width_frac: 0.25,
+            circular_crop: true,
+            rotation_deg: 0,
+            mirror_x: true,
+        };
+        let events = vec![
+            InputOverlayEvent::MouseClick {
+                timestamp_ms: 80,
+                rel_x: 0.5,
+                rel_y: 0.5,
+                button: "left".into(),
+            },
+            InputOverlayEvent::KeyPress {
+                timestamp_ms: 90,
+                label: "Ctrl+S".into(),
+                is_shortcut: true,
+            },
+        ];
+        let cfg = InputOverlayConfig {
+            show_keys: true,
+            shortcuts_only: true,
+            show_clicks: true,
+            paused: false,
+        };
+        let composited = composite_recording_overlays(
+            &frames[1].image,
+            120,
+            &events,
+            &cfg,
+            &[(&cam_cfg, &cam1)],
+        );
+        assert_ne!(composited.pixels, frames[1].image.pixels);
+
+        let gif_path = dir.join("out.gif");
+        let webp_path = dir.join("out.webp");
+        let mp4_path = dir.join("out.mp4");
+
+        let gif_sz = export_recording_gif(&frames, Some(&trim), &gif_path).unwrap();
+        let webp_sz = export_recording_webp(&frames, Some(&trim), &webp_path).unwrap();
+        let mp4_sz = export_recording_mp4(&frames, Some(&trim), None, &mp4_path).unwrap();
+
+        assert!(gif_sz > 50);
+        assert!(webp_sz > 50);
+        assert!(mp4_sz > 100);
+        assert_eq!(&fs::read(&gif_path).unwrap()[0..6], b"GIF89a");
+        assert_eq!(&fs::read(&webp_path).unwrap()[0..4], b"RIFF");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

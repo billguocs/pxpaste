@@ -1,0 +1,3587 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod dashboard;
+mod dock;
+mod hotkeys;
+mod i18n;
+mod longshot;
+mod overlay;
+mod overlay_draw;
+mod pins;
+mod recorder;
+mod tray;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use iced::futures::channel::mpsc;
+use iced::futures::StreamExt;
+use iced::keyboard;
+use iced::time;
+use iced::widget::{container, image as iced_image, operation, Space};
+use iced::window;
+use iced::{Element, Length, Point, Rectangle, Size, Subscription, Task, Theme};
+use pxpaste_app::capture::{
+    cancel_capture_session, capture_desktop_bundle, commit_capture_operation,
+    install_capture_bundle_if_current, record_capture_window_ready, run_headless_cli_if_requested,
+    CapturedDesktopBundle, CommitAction, CommitCaptureInput, CommitCaptureOutcome,
+};
+use pxpaste_app::ops::{self, RecordingSummary};
+use pxpaste_app::state::{resolve_data_dir, AppState};
+use pxpaste_core::ai_tasks::AiTaskKind;
+use pxpaste_core::annotation::{AnnotationKind, AnnotationObject};
+use pxpaste_core::compositor::composite_document;
+use pxpaste_core::document::RgbaImage;
+use pxpaste_core::geometry::{LogicalRect, PhysicalRect, PointF64};
+use pxpaste_core::pin::{PinContent, PinItem};
+use pxpaste_core::settings::{normalize_language, ExportFormat};
+use pxpaste_core::sync::{
+    apply_sync_envelope, extract_sync_envelope, merge_sync_envelopes, CloudSyncEnvelope,
+};
+use pxpaste_media::barcode::supported_barcode_formats;
+use pxpaste_media::exporters::{
+    convert_formula, StructuredDocument, TableDocument, TranslationDocument,
+};
+use pxpaste_media::ocr::OcrResult;
+use pxpaste_media::pdf::PdfPagePreset;
+use pxpaste_media::recorder::InputOverlayConfig;
+use pxpaste_media::stitch::{StitchDirection, StitchFrameStatus, StitchUpdate};
+#[cfg(target_os = "windows")]
+use raw_window_handle::RawWindowHandle;
+use tracing::{error, info, warn};
+
+use crate::dashboard::{view_dashboard, DashboardMessage, DashboardState};
+use crate::dock::{view_dock, DockMessage};
+use crate::hotkeys::{HotkeyAction, NativeHotkeys};
+use crate::i18n::tr;
+use crate::longshot::{view_longshot, LongshotMessage, LongshotViewState};
+use crate::overlay::{
+    begin_draft_annotation, inline_input_id, update_draft_annotation, view_overlay, DragMode,
+    InlinePrompt, OverlayMessage, OverlayTool, OverlayViewState,
+};
+use crate::overlay_draw::{hit_test_handle, HandleId};
+use crate::pins::{view_pin, PinMessage, PinTool, PinViewState};
+use crate::recorder::{view_recorder, RecorderMessage, RecorderViewState};
+use crate::tray::{take_signal_receiver, NativeSignal, NativeTray};
+
+#[derive(Debug, Clone)]
+struct StartupOptions {
+    data_dir: PathBuf,
+    auto_capture: bool,
+    auto_pin_clipboard: bool,
+    auto_dashboard: bool,
+}
+
+fn parse_startup_options(args: &[String]) -> StartupOptions {
+    let mut data_dir = resolve_data_dir("PxPaste");
+    let mut auto_capture = false;
+    let mut auto_pin_clipboard = false;
+    let mut auto_dashboard = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-dir" if i + 1 < args.len() => {
+                data_dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--capture" => {
+                auto_capture = true;
+                i += 1;
+            }
+            "--pin-clipboard" => {
+                auto_pin_clipboard = true;
+                i += 1;
+            }
+            "--dashboard" => {
+                auto_dashboard = true;
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    StartupOptions {
+        data_dir,
+        auto_capture,
+        auto_pin_clipboard,
+        auto_dashboard,
+    }
+}
+
+enum WindowKind {
+    Overlay(Box<OverlayViewState>),
+    Pin(Box<PinViewState>),
+    Dock,
+    Dashboard(Box<DashboardState>),
+    Longshot(Box<LongshotViewState>),
+    Recorder(Box<RecorderViewState>),
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    NativeSignal(NativeSignal),
+    StartCapture {
+        capture_and_copy: bool,
+        delay_seconds: u8,
+    },
+    CaptureWorkerFinished {
+        generation: u64,
+        result: Result<CapturedDesktopBundle, String>,
+    },
+    OverlayWindowOpened(window::Id),
+    OverlayPositioned(window::Id),
+    WindowResized(window::Id, Size),
+    WindowMoved(window::Id, Point),
+    WindowClosed(window::Id),
+    Overlay(window::Id, OverlayMessage),
+    UiControlProbeFinished {
+        generation: u64,
+        rect: Option<LogicalRect>,
+    },
+    RequestOverlaySaveAs,
+    OverlaySavePathPicked(Option<PathBuf>),
+    CommitFinished(Result<CommitCaptureOutcome, String>),
+    CancelCapture,
+
+    // Pin windows
+    PinWindowOpened(window::Id, String),
+    Pin(window::Id, PinMessage),
+    PinOcrFinished(window::Id, Result<OcrResult, String>),
+    PinSavePathPicked(window::Id, bool, Option<PathBuf>),
+    PinFromClipboard,
+    RestoreLastClosedPin,
+    ToggleGroupVisibility,
+    LivePinTick,
+
+    // Dock
+    ToggleDock,
+    Dock(window::Id, DockMessage),
+
+    // Dashboard
+    OpenDashboard,
+    Dashboard(window::Id, DashboardMessage),
+    DashboardSavePathPicked(String, Option<PathBuf>),
+    DashboardStudioResult(String),
+
+    // Longshot
+    StartLongshot(LogicalRect),
+    Longshot(window::Id, LongshotMessage),
+    LongshotStepFinished(Result<(StitchUpdate, RgbaImage), String>),
+    LongshotAutoTick,
+    LongshotSavePathPicked(String, Option<PathBuf>),
+
+    // Recorder
+    StartRecordingRegion(LogicalRect),
+    StopRecordingNow,
+    OpenRecorderWith(RecordingSummary),
+    Recorder(window::Id, RecorderMessage),
+    RecorderPlayTick,
+    RecorderExportPicked(String, Option<PathBuf>),
+
+    // Global keyboard / lifecycle
+    KeyPressed {
+        key: keyboard::Key,
+        modifiers: keyboard::Modifiers,
+    },
+    ToggleLanguage,
+    Quit,
+}
+
+struct DesktopApp {
+    state: Arc<AppState>,
+    tray: Option<NativeTray>,
+    hotkeys: Option<NativeHotkeys>,
+    windows: HashMap<window::Id, WindowKind>,
+    overlay_window_id: Option<window::Id>,
+    dock_window_id: Option<window::Id>,
+    dashboard_window_id: Option<window::Id>,
+    longshot_window_id: Option<window::Id>,
+    recorder_window_id: Option<window::Id>,
+    /// Separate mapping from persisted pin ID to active Iced `window::Id`.
+    pin_windows: HashMap<String, window::Id>,
+    committing: bool,
+}
+
+impl DesktopApp {
+    fn boot(opts: StartupOptions) -> (Self, Task<Message>) {
+        let app_state = match AppState::initialize_with_dir(opts.data_dir.clone()) {
+            Ok(s) => Arc::new(s),
+            Err(err) => {
+                error!(error = %err, dir = %opts.data_dir.display(), "failed to initialize AppState");
+                panic!("failed to initialize PxPaste AppState: {err}");
+            }
+        };
+
+        let settings = app_state.settings.read().clone();
+        let tray = match NativeTray::new(&settings.language) {
+            Ok(t) => Some(t),
+            Err(err) => {
+                warn!(error = %err, "system tray initialization failed");
+                None
+            }
+        };
+        let hotkeys = match NativeHotkeys::new(&settings.shortcuts) {
+            Ok(h) => Some(h),
+            Err(err) => {
+                warn!(error = %err, "global hotkey initialization failed");
+                None
+            }
+        };
+
+        info!(
+            data_dir = %app_state.data_dir.display(),
+            lang = %settings.language,
+            capture_hotkey = %settings.shortcuts.capture,
+            "PxPaste Iced daemon booted"
+        );
+
+        let mut app = Self {
+            state: app_state,
+            tray,
+            hotkeys,
+            windows: HashMap::new(),
+            overlay_window_id: None,
+            dock_window_id: None,
+            dashboard_window_id: None,
+            longshot_window_id: None,
+            recorder_window_id: None,
+            pin_windows: HashMap::new(),
+            committing: false,
+        };
+
+        let mut boot_tasks: Vec<Task<Message>> = Vec::new();
+
+        // Restore open pins from previous session if configured
+        for pin in ops::startup_pins_to_restore(&app.state) {
+            boot_tasks.push(app.open_pin_window(pin));
+        }
+        if settings.show_floating_dock {
+            boot_tasks.push(app.open_dock_window());
+        }
+        if opts.auto_capture {
+            boot_tasks.push(Task::done(Message::StartCapture {
+                capture_and_copy: false,
+                delay_seconds: 0,
+            }));
+        } else if opts.auto_pin_clipboard {
+            boot_tasks.push(Task::done(Message::PinFromClipboard));
+        } else if opts.auto_dashboard {
+            boot_tasks.push(Task::done(Message::OpenDashboard));
+        }
+
+        (app, Task::batch(boot_tasks))
+    }
+
+    fn title(&self, window_id: window::Id) -> String {
+        let lang = self.state.settings.read().language.clone();
+        match self.windows.get(&window_id) {
+            Some(WindowKind::Overlay(_)) => tr(&lang, "PxPaste 截图", "PxPaste Capture").into(),
+            Some(WindowKind::Pin(_)) => tr(&lang, "PxPaste 贴图", "PxPaste Pin").into(),
+            Some(WindowKind::Dock) => tr(&lang, "PxPaste 悬浮栏", "PxPaste Dock").into(),
+            Some(WindowKind::Dashboard(_)) => "PxPaste".into(),
+            Some(WindowKind::Longshot(_)) => {
+                tr(&lang, "PxPaste 长截图", "PxPaste Long Screenshot").into()
+            }
+            Some(WindowKind::Recorder(_)) => {
+                tr(&lang, "PxPaste 录屏剪辑", "PxPaste Recorder & Trim").into()
+            }
+            None => "PxPaste".into(),
+        }
+    }
+
+    fn theme(&self, _window_id: window::Id) -> Theme {
+        Theme::Dark
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let mut subs = vec![
+            Subscription::run(native_signal_stream).map(Message::NativeSignal),
+            window::close_events().map(Message::WindowClosed),
+            window::events().filter_map(|(id, ev)| match ev {
+                window::Event::Resized(size) => Some(Message::WindowResized(id, size)),
+                window::Event::Moved(pos) => Some(Message::WindowMoved(id, pos)),
+                _ => None,
+            }),
+        ];
+
+        // Keyboard subscription active whenever overlay, longshot, or any pin window is open
+        if self.overlay_window_id.is_some()
+            || self.longshot_window_id.is_some()
+            || !self.pin_windows.is_empty()
+        {
+            subs.push(keyboard::listen().filter_map(|ev| match ev {
+                keyboard::Event::KeyPressed { key, modifiers, .. } => {
+                    Some(Message::KeyPressed { key, modifiers })
+                }
+                _ => None,
+            }));
+        }
+
+        // Live window pin refresh timer (only runs when a live pin is open -> 0% idle CPU!)
+        let has_live_pin = self
+            .windows
+            .values()
+            .any(|wk| matches!(wk, WindowKind::Pin(p) if p.is_live_window()));
+        if has_live_pin {
+            subs.push(time::every(Duration::from_millis(120)).map(|_| Message::LivePinTick));
+        }
+
+        // Longshot auto-scroll timer
+        let ls_auto = self
+            .longshot_window_id
+            .and_then(|id| self.windows.get(&id))
+            .map(|wk| matches!(wk, WindowKind::Longshot(ls) if ls.auto_scrolling))
+            .unwrap_or(false);
+        if ls_auto {
+            subs.push(time::every(Duration::from_millis(420)).map(|_| Message::LongshotAutoTick));
+        }
+
+        // Recorder playback timer
+        let rec_playing = self
+            .recorder_window_id
+            .and_then(|id| self.windows.get(&id))
+            .map(|wk| matches!(wk, WindowKind::Recorder(r) if r.playing))
+            .unwrap_or(false);
+        if rec_playing {
+            subs.push(time::every(Duration::from_millis(66)).map(|_| Message::RecorderPlayTick));
+        }
+
+        Subscription::batch(subs)
+    }
+
+    fn active_overlay(&self) -> Option<&OverlayViewState> {
+        let id = self.overlay_window_id?;
+        match self.windows.get(&id) {
+            Some(WindowKind::Overlay(ov)) => Some(ov),
+            _ => None,
+        }
+    }
+
+    fn active_overlay_mut(&mut self) -> Option<&mut OverlayViewState> {
+        let id = self.overlay_window_id?;
+        match self.windows.get_mut(&id) {
+            Some(WindowKind::Overlay(ov)) => Some(ov),
+            _ => None,
+        }
+    }
+
+    fn close_overlay_window(&mut self) -> Task<Message> {
+        if let Some(win_id) = self.overlay_window_id.take() {
+            self.windows.remove(&win_id);
+            return window::close(win_id);
+        }
+        Task::none()
+    }
+
+    fn open_pin_window(&mut self, pin: PinItem) -> Task<Message> {
+        if let Some(&existing_id) = self.pin_windows.get(&pin.id) {
+            return window::gain_focus(existing_id);
+        }
+
+        let initial_img = match &pin.content {
+            PinContent::Image { .. } => ops::get_pin_composited_image(&self.state, &pin.id).ok(),
+            PinContent::LiveWindow { .. } => ops::capture_live_pin_frame(&self.state, &pin.id)
+                .ok()
+                .flatten(),
+            _ => None,
+        };
+        let groups = self
+            .state
+            .storage
+            .lock()
+            .list_pin_groups()
+            .unwrap_or_default();
+        let lang = self.state.settings.read().language.clone();
+        let pin_id = pin.id.clone();
+
+        #[cfg(target_os = "windows")]
+        let platform_specific = window::settings::PlatformSpecific {
+            drag_and_drop: false,
+            skip_taskbar: true,
+            undecorated_shadow: true,
+            corner_preference: window::settings::platform::CornerPreference::RoundSmall,
+        };
+        #[cfg(not(target_os = "windows"))]
+        let platform_specific = window::settings::PlatformSpecific::default();
+
+        let settings = window::Settings {
+            size: Size::new(
+                pin.display_width().max(60.0) as f32,
+                pin.display_height().max(40.0) as f32,
+            ),
+            position: window::Position::Specific(Point::new(pin.x as f32, pin.y as f32)),
+            visible: !pin.hidden,
+            resizable: false,
+            decorations: false,
+            transparent: true,
+            level: window::Level::AlwaysOnTop,
+            exit_on_close_request: false,
+            platform_specific,
+            ..window::Settings::default()
+        };
+
+        let (win_id, open_task) = window::open(settings);
+        let view_state = PinViewState::new(pin, initial_img, groups, lang);
+        self.pin_windows.insert(pin_id.clone(), win_id);
+        self.windows
+            .insert(win_id, WindowKind::Pin(Box::new(view_state)));
+
+        open_task.map(move |id| Message::PinWindowOpened(id, pin_id.clone()))
+    }
+
+    fn apply_pin_passthrough(&self, win_id: window::Id, enabled: bool) -> Task<Message> {
+        let iced_task = if enabled {
+            window::enable_mouse_passthrough(win_id)
+        } else {
+            window::disable_mouse_passthrough(win_id)
+        };
+        let app_state = Arc::clone(&self.state);
+        let native_task = window::run(win_id, move |win| {
+            #[cfg(target_os = "windows")]
+            {
+                if let Ok(handle) = win.window_handle() {
+                    if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                        let _ = app_state
+                            .platform
+                            .set_window_click_through(win32.hwnd.get(), enabled);
+                    }
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = (win, app_state, enabled);
+            }
+        })
+        .discard();
+        Task::batch([iced_task, native_task])
+    }
+
+    fn open_dock_window(&mut self) -> Task<Message> {
+        if let Some(id) = self.dock_window_id {
+            return window::gain_focus(id);
+        }
+
+        #[cfg(target_os = "windows")]
+        let platform_specific = window::settings::PlatformSpecific {
+            drag_and_drop: false,
+            skip_taskbar: true,
+            undecorated_shadow: true,
+            corner_preference: window::settings::platform::CornerPreference::Round,
+        };
+        #[cfg(not(target_os = "windows"))]
+        let platform_specific = window::settings::PlatformSpecific::default();
+
+        let settings = window::Settings {
+            size: Size::new(280.0, 46.0),
+            position: window::Position::Specific(Point::new(48.0, 48.0)),
+            visible: true,
+            resizable: false,
+            decorations: false,
+            transparent: true,
+            level: window::Level::AlwaysOnTop,
+            exit_on_close_request: false,
+            platform_specific,
+            ..window::Settings::default()
+        };
+        let (win_id, open_task) = window::open(settings);
+        self.dock_window_id = Some(win_id);
+        self.windows.insert(win_id, WindowKind::Dock);
+        open_task.discard()
+    }
+
+    fn build_dashboard_state(&self) -> DashboardState {
+        let diag = ops::get_diagnostics(&self.state);
+        let settings = self.state.settings.read().clone();
+        let storage = self.state.storage.lock();
+        let groups = storage.list_pin_groups().unwrap_or_default();
+        let pins = storage.list_pins(true).unwrap_or_default();
+        let history = storage.list_history(30).unwrap_or_default();
+        let reg_hist = storage.list_region_history(20).unwrap_or_default();
+        drop(storage);
+
+        let mut thumbs = HashMap::new();
+        for h in history.iter().take(12) {
+            if let Ok(doc) = self.state.get_or_load_document(&h.document_id) {
+                let comp = composite_document(&doc);
+                thumbs.insert(
+                    h.document_id.clone(),
+                    iced_image::Handle::from_rgba(comp.width, comp.height, comp.pixels),
+                );
+            }
+        }
+
+        let tts_voices = self.state.platform.list_tts_voices().unwrap_or_default();
+        let bc_formats = supported_barcode_formats();
+        let visible_windows = self
+            .state
+            .platform
+            .enumerate_visible_windows()
+            .unwrap_or_default();
+        let recoverable_recs = ops::list_recoverable_recordings(&self.state);
+        let recording_active = self.state.active_recording.lock().is_some();
+
+        DashboardState::new(
+            diag,
+            settings,
+            groups,
+            pins,
+            history,
+            thumbs,
+            tts_voices,
+            bc_formats,
+            visible_windows,
+            reg_hist,
+            recoverable_recs,
+            recording_active,
+        )
+    }
+
+    fn refresh_open_dashboard(&mut self) {
+        let Some(dash_id) = self.dashboard_window_id else {
+            return;
+        };
+        let fresh = self.build_dashboard_state();
+        if let Some(WindowKind::Dashboard(existing)) = self.windows.get_mut(&dash_id) {
+            existing.diagnostics = fresh.diagnostics;
+            existing.settings = fresh.settings;
+            existing.groups = fresh.groups;
+            existing.pins = fresh.pins;
+            existing.history = fresh.history;
+            existing.history_thumbs = fresh.history_thumbs;
+            existing.visible_windows = fresh.visible_windows;
+            existing.region_history = fresh.region_history;
+            existing.recoverable_recs = fresh.recoverable_recs;
+            existing.recording_active = fresh.recording_active;
+            if existing.selected_doc_id.is_empty() {
+                existing.selected_doc_id = fresh.selected_doc_id;
+            }
+        }
+    }
+
+    fn sync_language_everywhere(&mut self, lang: &str) {
+        if let Some(ref tray) = self.tray {
+            tray.refresh_language(lang);
+        }
+        for wk in self.windows.values_mut() {
+            match wk {
+                WindowKind::Overlay(ov) => ov.language = lang.to_string(),
+                WindowKind::Pin(p) => p.language = lang.to_string(),
+                WindowKind::Dashboard(d) => d.settings.language = lang.to_string(),
+                WindowKind::Longshot(ls) => ls.language = lang.to_string(),
+                WindowKind::Recorder(r) => r.language = lang.to_string(),
+                WindowKind::Dock => {}
+            }
+        }
+    }
+
+    fn dispatch_commit(
+        &mut self,
+        action: CommitAction,
+        save_path: Option<String>,
+    ) -> Task<Message> {
+        if self.committing {
+            return Task::none();
+        }
+        let Some((selection, start_point, shape, annotations)) =
+            self.active_overlay().and_then(|ov| {
+                let sel = ov.effective_selection_bounds()?;
+                Some((
+                    sel,
+                    ov.start_point,
+                    ov.build_selection_shape(),
+                    ov.annotations.objects().to_vec(),
+                ))
+            })
+        else {
+            return Task::none();
+        };
+        if selection.width < 2.0 || selection.height < 2.0 {
+            return Task::none();
+        }
+        self.committing = true;
+        let close_task = self.close_overlay_window();
+        let app_state = Arc::clone(&self.state);
+
+        let commit_task = Task::perform(
+            async move {
+                let (tx, rx) = iced::futures::channel::oneshot::channel();
+                std::thread::spawn(move || {
+                    let res = commit_capture_operation(
+                        &app_state,
+                        CommitCaptureInput {
+                            selection,
+                            start_point,
+                            action,
+                            shape,
+                            annotations,
+                            save_path,
+                            format: None,
+                        },
+                    );
+                    let _ = tx.send(res);
+                });
+                rx.await
+                    .unwrap_or_else(|_| Err("commit worker cancelled".to_string()))
+            },
+            Message::CommitFinished,
+        );
+
+        Task::batch([close_task, commit_task])
+    }
+
+    fn handle_overlay_message(&mut self, win_id: window::Id, ev: OverlayMessage) -> Task<Message> {
+        if self.overlay_window_id != Some(win_id) {
+            return Task::none();
+        }
+
+        match ev {
+            OverlayMessage::SelectTool(tool) => {
+                if let Some(ov) = self.active_overlay_mut() {
+                    ov.active_tool = tool;
+                    ov.inline_prompt = None;
+                    if tool == OverlayTool::Polygon {
+                        ov.polygon_points.clear();
+                        ov.polygon_closed = false;
+                    }
+                }
+                Task::none()
+            }
+            OverlayMessage::SelectColor(idx) => {
+                if let Some(ov) = self.active_overlay_mut() {
+                    ov.active_color_idx = idx;
+                }
+                Task::none()
+            }
+            OverlayMessage::CycleStrokeWidth => {
+                if let Some(ov) = self.active_overlay_mut() {
+                    ov.stroke_width = if ov.stroke_width <= 2.5 {
+                        4.0
+                    } else if ov.stroke_width <= 5.0 {
+                        7.0
+                    } else {
+                        2.0
+                    };
+                }
+                Task::none()
+            }
+            OverlayMessage::OpenWatermarkPrompt => {
+                if let Some(ov) = self.active_overlay_mut() {
+                    let center = Point::new(
+                        (ov.viewport_size.width * 0.5 - 180.0).max(20.0),
+                        (ov.viewport_size.height * 0.5 - 24.0).max(20.0),
+                    );
+                    ov.inline_prompt = Some(InlinePrompt {
+                        value: "PxPaste".to_string(),
+                        local_pos: center,
+                        doc_pos: PointF64::new(0.0, 0.0),
+                        is_watermark: true,
+                    });
+                    return operation::focus(inline_input_id());
+                }
+                Task::none()
+            }
+            OverlayMessage::InlineTextChanged(val) => {
+                if let Some(ov) = self.active_overlay_mut() {
+                    if let Some(ref mut p) = ov.inline_prompt {
+                        p.value = val;
+                    }
+                }
+                Task::none()
+            }
+            OverlayMessage::InlineTextSubmit => {
+                if let Some(ov) = self.active_overlay_mut() {
+                    if let Some(prompt) = ov.inline_prompt.take() {
+                        let trimmed = prompt.value.trim().to_string();
+                        if !trimmed.is_empty() {
+                            let color = ov.active_color();
+                            let sw = ov.stroke_width;
+                            let obj = if prompt.is_watermark {
+                                AnnotationObject::new(
+                                    color,
+                                    2.0,
+                                    1.0,
+                                    AnnotationKind::Watermark {
+                                        text: trimmed,
+                                        font_size: 22.0,
+                                        angle_deg: -28.0,
+                                        tile: true,
+                                    },
+                                )
+                            } else {
+                                AnnotationObject::new(
+                                    color,
+                                    sw,
+                                    1.0,
+                                    AnnotationKind::Text {
+                                        x: prompt.doc_pos.x,
+                                        y: prompt.doc_pos.y,
+                                        content: trimmed,
+                                        font_size: (sw * 6.0).max(18.0),
+                                    },
+                                )
+                            };
+                            ov.annotations.push(obj);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            OverlayMessage::InlineTextCancel => {
+                if let Some(ov) = self.active_overlay_mut() {
+                    ov.inline_prompt = None;
+                }
+                Task::none()
+            }
+            OverlayMessage::Undo => {
+                if let Some(ov) = self.active_overlay_mut() {
+                    ov.annotations.undo();
+                }
+                Task::none()
+            }
+            OverlayMessage::Redo => {
+                if let Some(ov) = self.active_overlay_mut() {
+                    ov.annotations.redo();
+                }
+                Task::none()
+            }
+            OverlayMessage::ActionLongshot => {
+                let region = self
+                    .active_overlay()
+                    .and_then(|ov| ov.effective_selection_bounds());
+                if let Some(r) = region {
+                    return self.update(Message::StartLongshot(r));
+                }
+                Task::none()
+            }
+            OverlayMessage::ActionRecord => {
+                let region = self
+                    .active_overlay()
+                    .and_then(|ov| ov.effective_selection_bounds());
+                if let Some(r) = region {
+                    return self.update(Message::StartRecordingRegion(r));
+                }
+                Task::none()
+            }
+            OverlayMessage::ActionPin => self.dispatch_commit(CommitAction::Pin, None),
+            OverlayMessage::ActionSave => self.update(Message::RequestOverlaySaveAs),
+            OverlayMessage::ActionCopy => self.dispatch_commit(CommitAction::Copy, None),
+            OverlayMessage::ActionCancel => self.update(Message::CancelCapture),
+
+            OverlayMessage::PointerPressed { local, logical } => {
+                let mut focus_inline = false;
+                if let Some(ov) = self.active_overlay_mut() {
+                    ov.cursor_local = Some(local);
+                    ov.cursor_logical = Some(logical);
+                    ov.drag_anchor = Some(logical);
+
+                    if ov.active_tool == OverlayTool::Polygon {
+                        if ov.polygon_closed {
+                            ov.polygon_points.clear();
+                            ov.polygon_closed = false;
+                        }
+                        ov.polygon_points.push(logical);
+                        ov.recompute_polygon_selection();
+                        return Task::none();
+                    }
+
+                    if ov.active_tool == OverlayTool::MultiRect && ov.selection.is_some() {
+                        ov.drag_mode = DragMode::AddingMultiRect;
+                        ov.draft_extra_rect =
+                            Some(LogicalRect::new(logical.x, logical.y, 0.0, 0.0));
+                        return Task::none();
+                    }
+
+                    if let Some(sel) = ov.selection {
+                        let vp = Rectangle::with_size(ov.viewport_size);
+                        let local_sel = ov.logical_rect_to_local(sel, vp);
+
+                        if ov.active_tool == OverlayTool::Select {
+                            if let Some(handle) = hit_test_handle(local_sel, local) {
+                                ov.drag_mode = DragMode::ResizingSelection(handle);
+                                ov.drag_initial_selection = Some(sel);
+                                return Task::none();
+                            }
+                        }
+
+                        if sel.contains_point(logical) {
+                            if ov.active_tool == OverlayTool::Select {
+                                ov.drag_mode = DragMode::MovingSelection;
+                                ov.drag_initial_selection = Some(sel);
+                                return Task::none();
+                            }
+
+                            let doc_pt = ov.logical_to_doc_pixel(logical);
+                            if ov.active_tool == OverlayTool::Step {
+                                let num = ov.step_counter;
+                                ov.step_counter += 1;
+                                let obj = AnnotationObject::new(
+                                    ov.active_color(),
+                                    ov.stroke_width,
+                                    1.0,
+                                    AnnotationKind::StepNumber {
+                                        x: doc_pt.x,
+                                        y: doc_pt.y,
+                                        number: num,
+                                        radius: 15.0,
+                                    },
+                                );
+                                ov.annotations.push(obj);
+                                return Task::none();
+                            }
+
+                            if ov.active_tool == OverlayTool::Text {
+                                ov.inline_prompt = Some(InlinePrompt {
+                                    value: String::new(),
+                                    local_pos: local,
+                                    doc_pos: doc_pt,
+                                    is_watermark: false,
+                                });
+                                focus_inline = true;
+                            } else if let Some(draft) = begin_draft_annotation(
+                                ov.active_tool,
+                                doc_pt,
+                                ov.active_color(),
+                                ov.stroke_width,
+                            ) {
+                                ov.drag_mode = DragMode::DrawingAnnotation;
+                                ov.draft_annotation = Some(draft);
+                                return Task::none();
+                            }
+                        }
+                    }
+
+                    if !focus_inline {
+                        ov.clear_selection();
+                        ov.drag_mode = DragMode::CreatingSelection;
+                        ov.drag_anchor = Some(logical);
+                        ov.start_point = logical;
+                        ov.selection = Some(LogicalRect::new(logical.x, logical.y, 0.0, 0.0));
+                    }
+                }
+                if focus_inline {
+                    return operation::focus(inline_input_id());
+                }
+                Task::none()
+            }
+
+            OverlayMessage::PointerMoved { local, logical } => {
+                let mut probe_request: Option<(u64, PointF64)> = None;
+                if let Some(ov) = self.active_overlay_mut() {
+                    ov.cursor_local = Some(local);
+                    ov.cursor_logical = Some(logical);
+
+                    match ov.drag_mode {
+                        DragMode::None => {
+                            if ov.selection.is_none() {
+                                ov.hovered_window = ov.hit_test_window(logical);
+                                if ov.control_snap_enabled {
+                                    let should_probe = ov
+                                        .last_control_probe
+                                        .map(|t| t.elapsed().as_millis() > 90)
+                                        .unwrap_or(true);
+                                    if should_probe {
+                                        ov.last_control_probe = Some(Instant::now());
+                                        probe_request = Some((ov.generation, logical));
+                                    }
+                                }
+                            }
+                        }
+                        DragMode::CreatingSelection => {
+                            if let Some(anchor) = ov.drag_anchor {
+                                ov.selection = Some(LogicalRect::new(
+                                    anchor.x.min(logical.x),
+                                    anchor.y.min(logical.y),
+                                    (logical.x - anchor.x).abs(),
+                                    (logical.y - anchor.y).abs(),
+                                ));
+                            }
+                        }
+                        DragMode::AddingMultiRect => {
+                            if let Some(anchor) = ov.drag_anchor {
+                                ov.draft_extra_rect = Some(LogicalRect::new(
+                                    anchor.x.min(logical.x),
+                                    anchor.y.min(logical.y),
+                                    (logical.x - anchor.x).abs(),
+                                    (logical.y - anchor.y).abs(),
+                                ));
+                            }
+                        }
+                        DragMode::MovingSelection => {
+                            if let (Some(anchor), Some(init)) =
+                                (ov.drag_anchor, ov.drag_initial_selection)
+                            {
+                                let vb = ov.virtual_bounds;
+                                let dx = logical.x - anchor.x;
+                                let dy = logical.y - anchor.y;
+                                let nx = (init.x + dx)
+                                    .clamp(vb.x, (vb.x + vb.width - init.width).max(vb.x));
+                                let ny = (init.y + dy)
+                                    .clamp(vb.y, (vb.y + vb.height - init.height).max(vb.y));
+                                ov.selection =
+                                    Some(LogicalRect::new(nx, ny, init.width, init.height));
+                            }
+                        }
+                        DragMode::ResizingSelection(handle) => {
+                            if let (Some(anchor), Some(init)) =
+                                (ov.drag_anchor, ov.drag_initial_selection)
+                            {
+                                let mut left = init.x;
+                                let mut top = init.y;
+                                let mut right = init.x + init.width;
+                                let mut bottom = init.y + init.height;
+                                let dx = logical.x - anchor.x;
+                                let dy = logical.y - anchor.y;
+
+                                match handle {
+                                    HandleId::Nw => {
+                                        left += dx;
+                                        top += dy;
+                                    }
+                                    HandleId::N => top += dy,
+                                    HandleId::Ne => {
+                                        right += dx;
+                                        top += dy;
+                                    }
+                                    HandleId::E => right += dx,
+                                    HandleId::Se => {
+                                        right += dx;
+                                        bottom += dy;
+                                    }
+                                    HandleId::S => bottom += dy,
+                                    HandleId::Sw => {
+                                        left += dx;
+                                        bottom += dy;
+                                    }
+                                    HandleId::W => left += dx,
+                                }
+                                ov.selection = Some(LogicalRect::new(
+                                    left.min(right),
+                                    top.min(bottom),
+                                    (right - left).abs().max(4.0),
+                                    (bottom - top).abs().max(4.0),
+                                ));
+                            }
+                        }
+                        DragMode::DrawingAnnotation => {
+                            if let Some(anchor) = ov.drag_anchor {
+                                let start_doc = ov.logical_to_doc_pixel(anchor);
+                                let curr_doc = ov.logical_to_doc_pixel(logical);
+                                if let Some(ref mut draft) = ov.draft_annotation {
+                                    update_draft_annotation(draft, start_doc, curr_doc);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some((generation, pt)) = probe_request {
+                    let app_state = Arc::clone(&self.state);
+                    return Task::perform(
+                        async move {
+                            let (tx, rx) = iced::futures::channel::oneshot::channel();
+                            std::thread::spawn(move || {
+                                let rect = app_state.platform.hit_test_ui_control(pt.x, pt.y);
+                                let _ = tx.send(rect);
+                            });
+                            rx.await.ok().flatten()
+                        },
+                        move |rect| Message::UiControlProbeFinished { generation, rect },
+                    );
+                }
+
+                Task::none()
+            }
+
+            OverlayMessage::PointerReleased { logical } => {
+                let mut auto_copy = false;
+                if let Some(ov) = self.active_overlay_mut() {
+                    match ov.drag_mode {
+                        DragMode::CreatingSelection => {
+                            if let Some(anchor) = ov.drag_anchor.take() {
+                                let w = (logical.x - anchor.x).abs();
+                                let h = (logical.y - anchor.y).abs();
+                                if w < 4.0 && h < 4.0 {
+                                    let snap = if ov.control_snap_enabled {
+                                        ov.snapped_control_rect.or_else(|| {
+                                            ov.hit_test_window(logical).map(|w| w.logical_bounds)
+                                        })
+                                    } else {
+                                        ov.hit_test_window(logical).map(|w| w.logical_bounds)
+                                    };
+                                    if let Some(r) = snap {
+                                        ov.selection = Some(r);
+                                        ov.start_point = PointF64::new(r.x + 1.0, r.y + 1.0);
+                                    } else {
+                                        ov.selection = None;
+                                    }
+                                } else {
+                                    ov.selection = Some(LogicalRect::new(
+                                        anchor.x.min(logical.x),
+                                        anchor.y.min(logical.y),
+                                        w,
+                                        h,
+                                    ));
+                                }
+                            }
+                            ov.drag_mode = DragMode::None;
+                            if ov.capture_and_copy {
+                                if let Some(sel) = ov.selection {
+                                    if sel.width >= 4.0 && sel.height >= 4.0 {
+                                        auto_copy = true;
+                                    }
+                                }
+                            }
+                        }
+                        DragMode::AddingMultiRect => {
+                            if let Some(extra) = ov.draft_extra_rect.take() {
+                                if extra.width >= 4.0 && extra.height >= 4.0 {
+                                    ov.extra_rects.push(extra);
+                                }
+                            }
+                            ov.drag_mode = DragMode::None;
+                            ov.drag_anchor = None;
+                        }
+                        DragMode::DrawingAnnotation => {
+                            if let Some(finished) = ov.draft_annotation.take() {
+                                ov.annotations.push(finished);
+                            }
+                            ov.drag_mode = DragMode::None;
+                            ov.drag_anchor = None;
+                        }
+                        _ => {
+                            ov.drag_mode = DragMode::None;
+                            ov.drag_anchor = None;
+                            ov.drag_initial_selection = None;
+                        }
+                    }
+                }
+                if auto_copy {
+                    return self.dispatch_commit(CommitAction::Copy, None);
+                }
+                Task::none()
+            }
+
+            OverlayMessage::RightClicked => {
+                let has_selection = self
+                    .active_overlay()
+                    .map(|ov| {
+                        ov.selection.is_some()
+                            || !ov.polygon_points.is_empty()
+                            || ov.inline_prompt.is_some()
+                    })
+                    .unwrap_or(false);
+                if has_selection {
+                    if let Some(ov) = self.active_overlay_mut() {
+                        if ov.inline_prompt.is_some() {
+                            ov.inline_prompt = None;
+                        } else {
+                            ov.clear_selection();
+                        }
+                    }
+                    Task::none()
+                } else {
+                    self.update(Message::CancelCapture)
+                }
+            }
+
+            OverlayMessage::DoubleClicked { logical } => {
+                if let Some(ov) = self.active_overlay_mut() {
+                    if ov.active_tool == OverlayTool::Polygon && ov.polygon_points.len() >= 3 {
+                        ov.polygon_closed = true;
+                        ov.recompute_polygon_selection();
+                        ov.active_tool = OverlayTool::Select;
+                        return Task::none();
+                    }
+                    if ov.active_tool == OverlayTool::Select {
+                        if let Some(sel) = ov.selection {
+                            if sel.contains_point(logical) {
+                                return self.dispatch_commit(CommitAction::Copy, None);
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
+        }
+    }
+
+    fn handle_pin_message(&mut self, win_id: window::Id, msg: PinMessage) -> Task<Message> {
+        let Some(WindowKind::Pin(pv)) = self.windows.get_mut(&win_id) else {
+            return Task::none();
+        };
+        let pin_id = pv.pin.id.clone();
+        let doc_id = match &pv.pin.content {
+            PinContent::Image { document_id, .. } => Some(document_id.clone()),
+            _ => None,
+        };
+
+        match msg {
+            PinMessage::StartDrag => window::drag(win_id),
+            PinMessage::CloseMenu => {
+                pv.menu_open = false;
+                Task::none()
+            }
+            PinMessage::RightClicked(pos) => {
+                pv.groups = self
+                    .state
+                    .storage
+                    .lock()
+                    .list_pin_groups()
+                    .unwrap_or_default();
+                pv.menu_open = true;
+                pv.menu_pos = pos;
+                Task::none()
+            }
+            PinMessage::WheelScrolled { delta_y, ctrl } => {
+                pv.menu_open = false;
+                let step = if delta_y > 0.0 { 1.0 } else { -1.0 };
+                if ctrl {
+                    let next_op = (pv.pin.opacity + step * 0.08).clamp(0.15, 1.0);
+                    if let Ok(updated) = ops::update_pin_geometry(
+                        &self.state,
+                        &pin_id,
+                        None,
+                        None,
+                        None,
+                        Some(next_op),
+                    ) {
+                        pv.pin = updated;
+                        let pct = (pv.pin.opacity * 100.0).round() as i32;
+                        let lbl = tr(&pv.language, "透明度", "Opacity").to_string();
+                        pv.show_hud(format!("{lbl} {pct}%"));
+                    }
+                    Task::none()
+                } else {
+                    let factor = if step > 0.0 { 1.1 } else { 1.0 / 1.1 };
+                    let next_zoom = (pv.pin.zoom * factor).clamp(0.2, 6.0);
+                    if let Ok(updated) = ops::update_pin_geometry(
+                        &self.state,
+                        &pin_id,
+                        None,
+                        None,
+                        Some(next_zoom),
+                        None,
+                    ) {
+                        let new_size = Size::new(
+                            updated.display_width().max(60.0) as f32,
+                            updated.display_height().max(40.0) as f32,
+                        );
+                        pv.pin = updated;
+                        pv.show_hud(format!("{}%", (pv.pin.zoom * 100.0).round() as i32));
+                        return window::resize(win_id, new_size);
+                    }
+                    Task::none()
+                }
+            }
+            PinMessage::ResetZoom => {
+                pv.menu_open = false;
+                if let Ok(updated) =
+                    ops::update_pin_geometry(&self.state, &pin_id, None, None, Some(1.0), None)
+                {
+                    let new_size = Size::new(
+                        updated.display_width().max(60.0) as f32,
+                        updated.display_height().max(40.0) as f32,
+                    );
+                    pv.pin = updated;
+                    pv.show_hud("100%");
+                    return window::resize(win_id, new_size);
+                }
+                Task::none()
+            }
+            PinMessage::ToggleClickThrough => {
+                pv.menu_open = false;
+                let next = !pv.pin.click_through;
+                if let Ok(updated) = ops::set_pin_click_through(&self.state, &pin_id, next) {
+                    pv.pin = updated;
+                    let msg = if next {
+                        tr(&pv.language, "鼠标穿透已开启", "Click-Through ON").to_string()
+                    } else {
+                        tr(&pv.language, "鼠标穿透已关闭", "Click-Through OFF").to_string()
+                    };
+                    pv.show_hud(msg);
+                    self.refresh_open_dashboard();
+                    return self.apply_pin_passthrough(win_id, next);
+                }
+                Task::none()
+            }
+            PinMessage::MoveToGroup(gid) => {
+                pv.menu_open = false;
+                if let Ok(updated) = ops::move_pin_to_group(&self.state, &pin_id, &gid) {
+                    pv.pin = updated;
+                    let msg = tr(&pv.language, "已切换分组", "Moved Group").to_string();
+                    pv.show_hud(msg);
+                    self.refresh_open_dashboard();
+                }
+                Task::none()
+            }
+            PinMessage::CopyPin => {
+                pv.menu_open = false;
+                let _ = ops::copy_pin_to_clipboard(&self.state, &pin_id);
+                let msg = tr(&pv.language, "已复制", "Copied").to_string();
+                pv.show_hud(msg);
+                Task::none()
+            }
+            PinMessage::CopyText(txt) => {
+                let _ = self.state.platform.clipboard_write_text(&txt);
+                let msg = tr(&pv.language, "已复制文字", "Copied text").to_string();
+                pv.show_hud(msg);
+                Task::none()
+            }
+            PinMessage::CopyFormulaFormat(fmt) => {
+                if let PinContent::Formula { ref latex, .. } = pv.pin.content {
+                    let conv = convert_formula(latex);
+                    let payload = match fmt.as_str() {
+                        "omml" => conv.word_omml,
+                        "typst" => conv.typst,
+                        _ => conv.latex,
+                    };
+                    let _ = self.state.platform.clipboard_write_text(&payload);
+                    pv.show_hud(format!("Copied {fmt}"));
+                }
+                Task::none()
+            }
+            PinMessage::SaveAs => {
+                pv.menu_open = false;
+                Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_file_name(format!(
+                                "pxpaste-pin-{}.png",
+                                chrono::Utc::now().timestamp_millis()
+                            ))
+                            .add_filter("PNG Image", &["png"])
+                            .add_filter("JPEG Image", &["jpg", "jpeg"])
+                            .add_filter("WebP Image", &["webp"])
+                            .save_file()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    move |p| Message::PinSavePathPicked(win_id, false, p),
+                )
+            }
+            PinMessage::SavePdf => {
+                pv.menu_open = false;
+                Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_file_name(format!(
+                                "pxpaste-pin-{}.pdf",
+                                chrono::Utc::now().timestamp_millis()
+                            ))
+                            .add_filter("PDF Document", &["pdf"])
+                            .save_file()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    move |p| Message::PinSavePathPicked(win_id, true, p),
+                )
+            }
+            PinMessage::ToggleAnnotate => {
+                pv.menu_open = false;
+                pv.ocr_select_mode = false;
+                pv.annotating = !pv.annotating;
+                Task::none()
+            }
+            PinMessage::SelectTool(t) => {
+                pv.active_tool = t;
+                Task::none()
+            }
+            PinMessage::SelectColor(idx) => {
+                pv.active_color_idx = idx;
+                Task::none()
+            }
+            PinMessage::ToggleOcrSelect => {
+                pv.menu_open = false;
+                pv.annotating = false;
+                pv.ocr_select_mode = !pv.ocr_select_mode;
+                if pv.ocr_select_mode {
+                    if let Some(did) = doc_id {
+                        let msg = tr(&pv.language, "正在识别文字...", "Running OCR...").to_string();
+                        pv.show_hud(msg);
+                        let app_state = Arc::clone(&self.state);
+                        return Task::perform(
+                            async move {
+                                let (tx, rx) = iced::futures::channel::oneshot::channel();
+                                std::thread::spawn(move || {
+                                    let r = ops::recognize_document_ocr(&app_state, &did, None);
+                                    let _ = tx.send(r);
+                                });
+                                rx.await.unwrap_or_else(|_| Err("OCR cancelled".into()))
+                            },
+                            move |res| Message::PinOcrFinished(win_id, res),
+                        );
+                    }
+                }
+                Task::none()
+            }
+            PinMessage::ScanBarcodes => {
+                pv.menu_open = false;
+                if let Some(did) = doc_id {
+                    if let Ok(codes) = ops::decode_document_barcodes(&self.state, &did) {
+                        if let Some(first) = codes.first() {
+                            let all = codes
+                                .iter()
+                                .map(|c| c.text.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            let _ = self.state.platform.clipboard_write_text(&all);
+                            pv.show_hud(format!(
+                                "{}: {}",
+                                first.format,
+                                first.text.chars().take(26).collect::<String>()
+                            ));
+                        } else {
+                            let msg =
+                                tr(&pv.language, "未识别到条码", "No barcode found").to_string();
+                            pv.show_hud(msg);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            PinMessage::Undo => {
+                if let Some(did) = doc_id {
+                    let _ = ops::undo_document_annotation(&self.state, &did);
+                    if let Ok(img) = ops::get_pin_composited_image(&self.state, &pin_id) {
+                        pv.set_image(img);
+                    }
+                }
+                Task::none()
+            }
+            PinMessage::Redo => {
+                if let Some(did) = doc_id {
+                    let _ = ops::redo_document_annotation(&self.state, &did);
+                    if let Ok(img) = ops::get_pin_composited_image(&self.state, &pin_id) {
+                        pv.set_image(img);
+                    }
+                }
+                Task::none()
+            }
+            PinMessage::CanvasPressed(pt) => {
+                if pv.ocr_select_mode {
+                    pv.ocr_drag_start = Some(pt);
+                    pv.selected_ocr_boxes.clear();
+                    pv.selected_ocr_text.clear();
+                    return Task::none();
+                }
+                if !pv.annotating {
+                    return Task::none();
+                }
+                pv.drag_start_doc = Some(pt);
+                if pv.active_tool == PinTool::Step {
+                    if let Some(did) = doc_id {
+                        let num = pv.step_counter;
+                        pv.step_counter += 1;
+                        let ann = AnnotationObject::new(
+                            pv.active_color(),
+                            3.0,
+                            1.0,
+                            AnnotationKind::StepNumber {
+                                x: pt.x,
+                                y: pt.y,
+                                number: num,
+                                radius: 15.0,
+                            },
+                        );
+                        let _ = ops::add_document_annotation(&self.state, &did, ann);
+                        if let Ok(img) = ops::get_pin_composited_image(&self.state, &pin_id) {
+                            pv.set_image(img);
+                        }
+                    }
+                    pv.drag_start_doc = None;
+                    return Task::none();
+                }
+                if matches!(pv.active_tool, PinTool::Erase | PinTool::AutoMosaic) {
+                    pv.drag_rect_doc = Some(LogicalRect::new(pt.x, pt.y, 0.0, 0.0));
+                    return Task::none();
+                }
+                let kind = match pv.active_tool {
+                    PinTool::Rect => AnnotationKind::Rect {
+                        x: pt.x,
+                        y: pt.y,
+                        width: 0.0,
+                        height: 0.0,
+                        filled: false,
+                    },
+                    PinTool::Arrow => AnnotationKind::Arrow {
+                        x1: pt.x,
+                        y1: pt.y,
+                        x2: pt.x,
+                        y2: pt.y,
+                        label: None,
+                    },
+                    PinTool::Highlighter => AnnotationKind::Freehand {
+                        points: vec![pt],
+                        highlighter: true,
+                    },
+                    PinTool::Mosaic => AnnotationKind::Mosaic {
+                        x: pt.x,
+                        y: pt.y,
+                        width: 0.0,
+                        height: 0.0,
+                        block_size: 12,
+                    },
+                    PinTool::Blur => AnnotationKind::Blur {
+                        x: pt.x,
+                        y: pt.y,
+                        width: 0.0,
+                        height: 0.0,
+                        radius: 8,
+                    },
+                    _ => return Task::none(),
+                };
+                let sw = if pv.active_tool == PinTool::Highlighter {
+                    14.0
+                } else {
+                    3.0
+                };
+                pv.draft_ann = Some(AnnotationObject::new(pv.active_color(), sw, 1.0, kind));
+                Task::none()
+            }
+            PinMessage::CanvasMoved(pt) => {
+                if pv.ocr_select_mode {
+                    if let (Some(start), Some(ref ocr)) = (pv.ocr_drag_start, &pv.ocr_data) {
+                        let drag = LogicalRect::new(
+                            start.x.min(pt.x),
+                            start.y.min(pt.y),
+                            (pt.x - start.x).abs(),
+                            (pt.y - start.y).abs(),
+                        );
+                        let mut hit_lines = Vec::new();
+                        let mut boxes = Vec::new();
+                        for line in &ocr.lines {
+                            let words: Vec<_> = line
+                                .words
+                                .iter()
+                                .filter(|w| {
+                                    w.bounds.x + w.bounds.width >= drag.x
+                                        && w.bounds.x <= drag.x + drag.width
+                                        && w.bounds.y + w.bounds.height >= drag.y
+                                        && w.bounds.y <= drag.y + drag.height
+                                })
+                                .collect();
+                            if !words.is_empty() {
+                                hit_lines.push(
+                                    words
+                                        .iter()
+                                        .map(|w| w.text.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(" "),
+                                );
+                                let x0 = words
+                                    .iter()
+                                    .map(|w| w.bounds.x)
+                                    .fold(f64::INFINITY, f64::min);
+                                let y0 = words
+                                    .iter()
+                                    .map(|w| w.bounds.y)
+                                    .fold(f64::INFINITY, f64::min);
+                                let x1 = words
+                                    .iter()
+                                    .map(|w| w.bounds.x + w.bounds.width)
+                                    .fold(f64::NEG_INFINITY, f64::max);
+                                let y1 = words
+                                    .iter()
+                                    .map(|w| w.bounds.y + w.bounds.height)
+                                    .fold(f64::NEG_INFINITY, f64::max);
+                                boxes.push(LogicalRect::new(x0, y0, x1 - x0, y1 - y0));
+                            }
+                        }
+                        pv.selected_ocr_text = hit_lines.join("\n");
+                        pv.selected_ocr_boxes = boxes;
+                    }
+                    return Task::none();
+                }
+                if let Some(start) = pv.drag_start_doc {
+                    if pv.drag_rect_doc.is_some() {
+                        pv.drag_rect_doc = Some(LogicalRect::new(
+                            start.x.min(pt.x),
+                            start.y.min(pt.y),
+                            (pt.x - start.x).abs(),
+                            (pt.y - start.y).abs(),
+                        ));
+                    } else if let Some(ref mut ann) = pv.draft_ann {
+                        update_draft_annotation(ann, start, pt);
+                    }
+                }
+                Task::none()
+            }
+            PinMessage::CanvasReleased => {
+                if pv.ocr_select_mode {
+                    pv.ocr_drag_start = None;
+                    return Task::none();
+                }
+                pv.drag_start_doc = None;
+                if let Some(rect) = pv.drag_rect_doc.take() {
+                    if rect.width >= 6.0 && rect.height >= 6.0 {
+                        if let Some(did) = doc_id {
+                            if pv.active_tool == PinTool::Erase {
+                                let _ = ops::smart_erase_document(
+                                    &self.state,
+                                    &did,
+                                    rect.x.max(0.0).round() as u32,
+                                    rect.y.max(0.0).round() as u32,
+                                    rect.width.round().max(1.0) as u32,
+                                    rect.height.round().max(1.0) as u32,
+                                );
+                                let msg =
+                                    tr(&pv.language, "已智能消除", "Smart Erased").to_string();
+                                pv.show_hud(msg);
+                            } else if pv.active_tool == PinTool::AutoMosaic {
+                                let _ = ops::auto_mosaic_match_document(
+                                    &self.state,
+                                    &did,
+                                    rect,
+                                    0.86,
+                                    12,
+                                );
+                                let msg =
+                                    tr(&pv.language, "已同步遮挡同类区域", "Auto-Mosaic Synced")
+                                        .to_string();
+                                pv.show_hud(msg);
+                            }
+                            if let Ok(img) = ops::get_pin_composited_image(&self.state, &pin_id) {
+                                pv.set_image(img);
+                            }
+                        }
+                    }
+                    return Task::none();
+                }
+                if let Some(finished) = pv.draft_ann.take() {
+                    if let Some(did) = doc_id {
+                        let _ = ops::add_document_annotation(&self.state, &did, finished);
+                        if let Ok(img) = ops::get_pin_composited_image(&self.state, &pin_id) {
+                            pv.set_image(img);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            PinMessage::DoubleClicked | PinMessage::ClosePin => {
+                let _ = ops::close_pin_record(&self.state, &pin_id);
+                self.pin_windows.remove(&pin_id);
+                self.windows.remove(&win_id);
+                self.refresh_open_dashboard();
+                window::close(win_id)
+            }
+        }
+    }
+
+    fn handle_dashboard_message(
+        &mut self,
+        win_id: window::Id,
+        msg: DashboardMessage,
+    ) -> Task<Message> {
+        if self.dashboard_window_id != Some(win_id) {
+            return Task::none();
+        }
+        let set_toast = |this: &mut Self, text: String| {
+            if let Some(WindowKind::Dashboard(d)) = this.windows.get_mut(&win_id) {
+                d.toast = Some(text);
+            }
+        };
+
+        match msg {
+            DashboardMessage::SelectTab(tab) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.active_tab = tab;
+                    d.toast = None;
+                }
+                Task::none()
+            }
+            DashboardMessage::Refresh => {
+                self.refresh_open_dashboard();
+                Task::none()
+            }
+            DashboardMessage::QuickToggleLanguage => self.update(Message::ToggleLanguage),
+            DashboardMessage::SetLanguage(lang) => {
+                let mut cfg = self.state.settings.read().clone();
+                cfg.language = normalize_language(&lang);
+                if let Ok(saved) = ops::save_settings(&self.state, cfg) {
+                    self.sync_language_everywhere(&saved.language);
+                }
+                Task::none()
+            }
+            DashboardMessage::CaptureRegion => self.update(Message::StartCapture {
+                capture_and_copy: false,
+                delay_seconds: 0,
+            }),
+            DashboardMessage::CaptureAndCopy => self.update(Message::StartCapture {
+                capture_and_copy: true,
+                delay_seconds: 0,
+            }),
+            DashboardMessage::PinClipboard => self.update(Message::PinFromClipboard),
+            DashboardMessage::RestoreLastClosed => self.update(Message::RestoreLastClosedPin),
+            DashboardMessage::ToggleGroupPins => self.update(Message::ToggleGroupVisibility),
+            DashboardMessage::RequestScreenPermission => {
+                let _ = self.state.platform.request_screen_recording_permission();
+                self.refresh_open_dashboard();
+                Task::none()
+            }
+            DashboardMessage::SelectGroup(gid) => {
+                let _ = ops::set_active_group(&self.state, &gid);
+                self.refresh_open_dashboard();
+                Task::none()
+            }
+            DashboardMessage::NewGroupNameChanged(val) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.new_group_name = val;
+                }
+                Task::none()
+            }
+            DashboardMessage::CreateGroup => {
+                let name = if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    std::mem::take(&mut d.new_group_name)
+                } else {
+                    String::new()
+                };
+                if let Ok(g) = ops::create_pin_group(&self.state, &name) {
+                    let _ = ops::set_active_group(&self.state, &g.id);
+                    self.refresh_open_dashboard();
+                    set_toast(self, format!("Created group: {}", g.name));
+                }
+                Task::none()
+            }
+            DashboardMessage::TogglePinClickThrough(pid, enabled) => {
+                let _ = ops::set_pin_click_through(&self.state, &pid, enabled);
+                self.refresh_open_dashboard();
+                if let Some(&pwin) = self.pin_windows.get(&pid) {
+                    if let Some(WindowKind::Pin(pv)) = self.windows.get_mut(&pwin) {
+                        pv.pin.click_through = enabled;
+                    }
+                    return self.apply_pin_passthrough(pwin, enabled);
+                }
+                Task::none()
+            }
+            DashboardMessage::CopyPin(pid) => {
+                let _ = ops::copy_pin_to_clipboard(&self.state, &pid);
+                set_toast(self, "Copied pin".into());
+                Task::none()
+            }
+            DashboardMessage::ClosePin(pid) => {
+                let _ = ops::close_pin_record(&self.state, &pid);
+                let task = if let Some(pwin) = self.pin_windows.remove(&pid) {
+                    self.windows.remove(&pwin);
+                    window::close(pwin)
+                } else {
+                    Task::none()
+                };
+                self.refresh_open_dashboard();
+                task
+            }
+            DashboardMessage::RestorePin(pid) => {
+                if let Ok(pin) = ops::restore_specific_pin(&self.state, &pid) {
+                    let t = self.open_pin_window(pin);
+                    self.refresh_open_dashboard();
+                    return t;
+                }
+                Task::none()
+            }
+            DashboardMessage::DeletePin(pid) => {
+                let _ = self.state.storage.lock().delete_pin(&pid);
+                if let Some(pwin) = self.pin_windows.remove(&pid) {
+                    self.windows.remove(&pwin);
+                    self.refresh_open_dashboard();
+                    return window::close(pwin);
+                }
+                self.refresh_open_dashboard();
+                Task::none()
+            }
+            DashboardMessage::PinFromDoc(did) => {
+                if let Ok(pin) = ops::pin_from_document(&self.state, &did) {
+                    let t = self.open_pin_window(pin);
+                    self.refresh_open_dashboard();
+                    return t;
+                }
+                Task::none()
+            }
+            DashboardMessage::CopyDoc(did) => {
+                let _ = ops::copy_document_to_clipboard(&self.state, &did);
+                set_toast(self, "Copied image".into());
+                Task::none()
+            }
+            DashboardMessage::SaveDoc(did) => Task::perform(
+                async move {
+                    rfd::AsyncFileDialog::new()
+                        .set_file_name(format!(
+                            "pxpaste-{}.png",
+                            chrono::Utc::now().timestamp_millis()
+                        ))
+                        .add_filter("PNG Image", &["png"])
+                        .add_filter("JPEG Image", &["jpg", "jpeg"])
+                        .add_filter("WebP Image", &["webp"])
+                        .save_file()
+                        .await
+                        .map(|h| h.path().to_path_buf())
+                },
+                move |p| Message::DashboardSavePathPicked(did.clone(), p),
+            ),
+            DashboardMessage::DeleteHistory(hid) => {
+                let _ = self.state.storage.lock().delete_history_entry(&hid);
+                self.refresh_open_dashboard();
+                Task::none()
+            }
+
+            // Studio handlers
+            DashboardMessage::SelectStudioDoc(did) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.selected_doc_id = did;
+                }
+                Task::none()
+            }
+            DashboardMessage::OcrTextChanged(txt) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.ocr_text = txt;
+                }
+                Task::none()
+            }
+            DashboardMessage::SelectTtsVoice(v) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.selected_voice = v;
+                }
+                Task::none()
+            }
+            DashboardMessage::RunOcr => {
+                let doc_id = match self.windows.get(&win_id) {
+                    Some(WindowKind::Dashboard(d)) => d.selected_doc_id.clone(),
+                    _ => return Task::none(),
+                };
+                if doc_id.is_empty() {
+                    set_toast(self, "Select a capture document first".into());
+                    return Task::none();
+                }
+                match ops::recognize_document_ocr(&self.state, &doc_id, None) {
+                    Ok(res) => {
+                        let count = res.lines.len();
+                        if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                            d.ocr_text = res.full_text;
+                        }
+                        set_toast(self, format!("OCR done ({count} lines)"));
+                    }
+                    Err(e) => set_toast(self, e),
+                }
+                Task::none()
+            }
+            DashboardMessage::SpeakOcrText => {
+                let (txt, voice) = match self.windows.get(&win_id) {
+                    Some(WindowKind::Dashboard(d)) => {
+                        (d.ocr_text.clone(), d.selected_voice.clone())
+                    }
+                    _ => return Task::none(),
+                };
+                let v_opt = (!voice.is_empty()).then_some(voice);
+                match self.state.platform.speak_text(&txt, v_opt.as_deref()) {
+                    Ok(()) => set_toast(self, "Speaking...".into()),
+                    Err(e) => set_toast(self, e.to_string()),
+                }
+                Task::none()
+            }
+            DashboardMessage::StopSpeaking => {
+                let _ = self.state.platform.stop_speaking();
+                set_toast(self, "Speech stopped".into());
+                Task::none()
+            }
+            DashboardMessage::ExportTtsWav => {
+                let (txt, voice) = match self.windows.get(&win_id) {
+                    Some(WindowKind::Dashboard(d)) => {
+                        (d.ocr_text.clone(), d.selected_voice.clone())
+                    }
+                    _ => return Task::none(),
+                };
+                let app_state = Arc::clone(&self.state);
+                Task::perform(
+                    async move {
+                        let Some(file) = rfd::AsyncFileDialog::new()
+                            .set_file_name(format!(
+                                "pxpaste-tts-{}.wav",
+                                chrono::Utc::now().timestamp_millis()
+                            ))
+                            .add_filter("WAV Audio", &["wav"])
+                            .save_file()
+                            .await
+                        else {
+                            return String::new();
+                        };
+                        let v_opt = (!voice.is_empty()).then_some(voice);
+                        match app_state
+                            .platform
+                            .export_tts_wav(&txt, v_opt.as_deref(), file.path())
+                        {
+                            Ok(bytes) => format!("Saved WAV ({:.1} KB)", bytes as f64 / 1024.0),
+                            Err(e) => e.to_string(),
+                        }
+                    },
+                    Message::DashboardStudioResult,
+                )
+            }
+            DashboardMessage::ScanBarcodes => {
+                let doc_id = match self.windows.get(&win_id) {
+                    Some(WindowKind::Dashboard(d)) => d.selected_doc_id.clone(),
+                    _ => return Task::none(),
+                };
+                if let Ok(codes) = ops::decode_document_barcodes(&self.state, &doc_id) {
+                    let count = codes.len();
+                    if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                        d.barcodes = codes;
+                    }
+                    set_toast(self, format!("Detected {count} barcode(s)"));
+                }
+                Task::none()
+            }
+            DashboardMessage::CopyText(txt) => {
+                let _ = self.state.platform.clipboard_write_text(&txt);
+                set_toast(self, "Copied text".into());
+                Task::none()
+            }
+            DashboardMessage::SelectAiKind(kind) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.ai_kind = kind;
+                }
+                Task::none()
+            }
+            DashboardMessage::AiTargetLangChanged(val) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.ai_target_lang = val;
+                }
+                Task::none()
+            }
+            DashboardMessage::RunAiTask => {
+                let (kind, doc_id, target) = match self.windows.get(&win_id) {
+                    Some(WindowKind::Dashboard(d)) => (
+                        d.ai_kind,
+                        d.selected_doc_id.clone(),
+                        d.ai_target_lang.clone(),
+                    ),
+                    _ => return Task::none(),
+                };
+                if doc_id.is_empty() {
+                    set_toast(self, "Select a document first".into());
+                    return Task::none();
+                }
+                match ops::run_ai_task(&self.state, kind, &doc_id, &target) {
+                    Ok(rec) => {
+                        if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                            d.ai_status = format!("{:?} ({})", rec.status, rec.provider_label);
+                            if let Some(val) = rec.result_json {
+                                match kind {
+                                    AiTaskKind::Translate => {
+                                        d.translation_doc =
+                                            serde_json::from_value::<TranslationDocument>(val).ok();
+                                    }
+                                    AiTaskKind::Table => {
+                                        d.table_doc =
+                                            serde_json::from_value::<TableDocument>(val).ok();
+                                    }
+                                    AiTaskKind::Document => {
+                                        d.structured_doc =
+                                            serde_json::from_value::<StructuredDocument>(val).ok();
+                                    }
+                                    AiTaskKind::Formula => {
+                                        if let Ok(conv) =
+                                            serde_json::from_value::<
+                                                pxpaste_media::exporters::FormulaConversions,
+                                            >(val)
+                                        {
+                                            d.formula_input = conv.latex.clone();
+                                            d.formula_conv = Some(conv);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => set_toast(self, e),
+                }
+                Task::none()
+            }
+            DashboardMessage::FormulaInputChanged(v) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.formula_input = v;
+                }
+                Task::none()
+            }
+            DashboardMessage::ConvertFormula => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.formula_conv = Some(convert_formula(&d.formula_input));
+                }
+                Task::none()
+            }
+            DashboardMessage::PinFormula => {
+                let latex = match self.windows.get(&win_id) {
+                    Some(WindowKind::Dashboard(d)) => d.formula_input.clone(),
+                    _ => return Task::none(),
+                };
+                if let Ok(pin) = ops::pin_formula(&self.state, latex) {
+                    let t = self.open_pin_window(pin);
+                    self.refresh_open_dashboard();
+                    return t;
+                }
+                Task::none()
+            }
+            DashboardMessage::PinTranslationBackfill => {
+                let (did, tr_doc) = match self.windows.get(&win_id) {
+                    Some(WindowKind::Dashboard(d)) => {
+                        (d.selected_doc_id.clone(), d.translation_doc.clone())
+                    }
+                    _ => return Task::none(),
+                };
+                if let Some(tr_doc) = tr_doc {
+                    if let Ok(pin) = ops::pin_translation_backfill(&self.state, &did, tr_doc) {
+                        let t = self.open_pin_window(pin);
+                        self.refresh_open_dashboard();
+                        return t;
+                    }
+                }
+                Task::none()
+            }
+            DashboardMessage::ExportTable(fmt) => {
+                let tbl = match self.windows.get(&win_id) {
+                    Some(WindowKind::Dashboard(d)) => d.table_doc.clone(),
+                    _ => return Task::none(),
+                };
+                let Some(tbl) = tbl else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        let ext = if fmt == "xlsx" { "xlsx" } else { "csv" };
+                        let Some(file) = rfd::AsyncFileDialog::new()
+                            .set_file_name(format!("pxpaste-table.{ext}"))
+                            .add_filter(ext.to_uppercase(), &[ext])
+                            .save_file()
+                            .await
+                        else {
+                            return String::new();
+                        };
+                        let res = if ext == "xlsx" {
+                            tbl.export_xlsx(file.path()).map_err(|e| e.to_string())
+                        } else {
+                            let csv = tbl.to_csv();
+                            std::fs::write(file.path(), csv.as_bytes())
+                                .map(|_| csv.len())
+                                .map_err(|e| e.to_string())
+                        };
+                        match res {
+                            Ok(n) => format!("Exported {ext} ({n} bytes)"),
+                            Err(e) => e,
+                        }
+                    },
+                    Message::DashboardStudioResult,
+                )
+            }
+            DashboardMessage::ExportStructuredDoc(fmt) => {
+                let doc = match self.windows.get(&win_id) {
+                    Some(WindowKind::Dashboard(d)) => d.structured_doc.clone(),
+                    _ => return Task::none(),
+                };
+                let Some(doc) = doc else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        let ext = match fmt.as_str() {
+                            "docx" => "docx",
+                            "latex" => "tex",
+                            _ => "md",
+                        };
+                        let Some(file) = rfd::AsyncFileDialog::new()
+                            .set_file_name(format!("pxpaste-doc.{ext}"))
+                            .add_filter(ext.to_uppercase(), &[ext])
+                            .save_file()
+                            .await
+                        else {
+                            return String::new();
+                        };
+                        let res = match ext {
+                            "docx" => doc.export_docx(file.path()).map_err(|e| e.to_string()),
+                            "tex" => {
+                                let s = doc.to_latex();
+                                std::fs::write(file.path(), s.as_bytes())
+                                    .map(|_| s.len())
+                                    .map_err(|e| e.to_string())
+                            }
+                            _ => {
+                                let s = doc.to_markdown();
+                                std::fs::write(file.path(), s.as_bytes())
+                                    .map(|_| s.len())
+                                    .map_err(|e| e.to_string())
+                            }
+                        };
+                        match res {
+                            Ok(n) => format!("Exported {ext} ({n} bytes)"),
+                            Err(e) => e,
+                        }
+                    },
+                    Message::DashboardStudioResult,
+                )
+            }
+            DashboardMessage::SelectPreviewFormat(fmt) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.preview_format = fmt;
+                }
+                Task::none()
+            }
+            DashboardMessage::PreviewQualityChanged(q) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.preview_quality = q;
+                }
+                Task::none()
+            }
+            DashboardMessage::PreviewScaleChanged(s) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.preview_scale = s;
+                }
+                Task::none()
+            }
+            DashboardMessage::RunEncodingPreview => {
+                let (did, rev, fmt, q, sc) = match self.windows.get_mut(&win_id) {
+                    Some(WindowKind::Dashboard(d)) => {
+                        d.preview_rev += 1;
+                        (
+                            d.selected_doc_id.clone(),
+                            d.preview_rev,
+                            d.preview_format,
+                            d.preview_quality,
+                            d.preview_scale,
+                        )
+                    }
+                    _ => return Task::none(),
+                };
+                match ops::preview_document_encoding(&self.state, &did, rev, fmt, q, sc) {
+                    Ok((bytes, img)) => {
+                        if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                            d.preview_bytes = Some(bytes);
+                            d.preview_handle = Some(iced_image::Handle::from_rgba(
+                                img.width, img.height, img.pixels,
+                            ));
+                        }
+                    }
+                    Err(e) => set_toast(self, e),
+                }
+                Task::none()
+            }
+            DashboardMessage::SaveEncodingPreview => {
+                let fmt = match self.windows.get(&win_id) {
+                    Some(WindowKind::Dashboard(d)) => d.preview_format,
+                    _ => return Task::none(),
+                };
+                let app_state = Arc::clone(&self.state);
+                Task::perform(
+                    async move {
+                        let ext = match fmt {
+                            ExportFormat::Jpeg => "jpg",
+                            ExportFormat::Webp => "webp",
+                            ExportFormat::Tiff => "tiff",
+                            ExportFormat::Png => "png",
+                        };
+                        let Some(file) = rfd::AsyncFileDialog::new()
+                            .set_file_name(format!("pxpaste-preview.{ext}"))
+                            .add_filter(ext.to_uppercase(), &[ext])
+                            .save_file()
+                            .await
+                        else {
+                            return String::new();
+                        };
+                        match ops::save_cached_encoding_preview(&app_state, file.path()) {
+                            Ok(b) => format!("Saved exact {:.1} KB", b as f64 / 1024.0),
+                            Err(e) => e,
+                        }
+                    },
+                    Message::DashboardStudioResult,
+                )
+            }
+            DashboardMessage::SelectPdfPreset(p) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.pdf_preset = p;
+                }
+                Task::none()
+            }
+            DashboardMessage::CalcPdfPages => {
+                let (did, preset) = match self.windows.get(&win_id) {
+                    Some(WindowKind::Dashboard(d)) => (d.selected_doc_id.clone(), d.pdf_preset),
+                    _ => return Task::none(),
+                };
+                if let Ok(plan) = ops::preview_pdf_pagination(&self.state, &did, preset, 24.0) {
+                    if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                        d.pdf_page_count = Some(plan.page_count);
+                    }
+                }
+                Task::none()
+            }
+            DashboardMessage::ExportPdf => {
+                let (did, preset) = match self.windows.get(&win_id) {
+                    Some(WindowKind::Dashboard(d)) => (d.selected_doc_id.clone(), d.pdf_preset),
+                    _ => return Task::none(),
+                };
+                let app_state = Arc::clone(&self.state);
+                Task::perform(
+                    async move {
+                        let Some(file) = rfd::AsyncFileDialog::new()
+                            .set_file_name(format!(
+                                "pxpaste-{}.pdf",
+                                chrono::Utc::now().timestamp_millis()
+                            ))
+                            .add_filter("PDF Document", &["pdf"])
+                            .save_file()
+                            .await
+                        else {
+                            return String::new();
+                        };
+                        match ops::export_document_pdf(&app_state, &did, file.path(), preset, 24.0)
+                        {
+                            Ok(sum) => format!(
+                                "Exported {} page(s) ({:.1} KB)",
+                                sum.page_count,
+                                sum.bytes_written as f64 / 1024.0
+                            ),
+                            Err(e) => e,
+                        }
+                    },
+                    Message::DashboardStudioResult,
+                )
+            }
+
+            // Tools & Sync handlers
+            DashboardMessage::DelayedCapture(secs) => self.update(Message::StartCapture {
+                capture_and_copy: false,
+                delay_seconds: secs,
+            }),
+            DashboardMessage::ToggleFloatingDock => self.update(Message::ToggleDock),
+            DashboardMessage::StopRecording => self.update(Message::StopRecordingNow),
+            DashboardMessage::PinLiveWindow(wid, title) => {
+                match ops::pin_live_window(&self.state, wid, title) {
+                    Ok(pin) => {
+                        let t = self.open_pin_window(pin);
+                        self.refresh_open_dashboard();
+                        t
+                    }
+                    Err(e) => {
+                        set_toast(self, e);
+                        Task::none()
+                    }
+                }
+            }
+            DashboardMessage::RecordRegion(rid) => {
+                let bounds = self.windows.get(&win_id).and_then(|wk| match wk {
+                    WindowKind::Dashboard(d) => d
+                        .region_history
+                        .iter()
+                        .find(|r| r.id == rid)
+                        .map(|r| r.bounds),
+                    _ => None,
+                });
+                if let Some(b) = bounds {
+                    return self.update(Message::StartRecordingRegion(b));
+                }
+                Task::none()
+            }
+            DashboardMessage::LoadRecoverableRecording(sid) => {
+                match ops::load_recoverable_recording(&self.state, &sid) {
+                    Ok(sum) => self.update(Message::OpenRecorderWith(sum)),
+                    Err(e) => {
+                        set_toast(self, e);
+                        Task::none()
+                    }
+                }
+            }
+            DashboardMessage::RunScriptAction(aid) => {
+                let (did, txt) = match self.windows.get(&win_id) {
+                    Some(WindowKind::Dashboard(d)) => (
+                        (!d.selected_doc_id.is_empty()).then(|| d.selected_doc_id.clone()),
+                        (!d.ocr_text.is_empty()).then(|| d.ocr_text.clone()),
+                    ),
+                    _ => return Task::none(),
+                };
+                match ops::run_script_action(&self.state, &aid, did.as_deref(), txt.as_deref()) {
+                    Ok(out) => set_toast(self, format!("Script OK: {out}")),
+                    Err(e) => set_toast(self, format!("Script error: {e}")),
+                }
+                Task::none()
+            }
+            DashboardMessage::SyncAccountChanged(v) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.sync_account = v;
+                }
+                Task::none()
+            }
+            DashboardMessage::ExportSyncEnvelope => {
+                let acct = match self.windows.get(&win_id) {
+                    Some(WindowKind::Dashboard(d)) => d.sync_account.clone(),
+                    _ => return Task::none(),
+                };
+                let cfg = self.state.settings.read().clone();
+                let env = extract_sync_envelope(acct, self.state.platform.platform_name(), &cfg, 1);
+                let json = serde_json::to_string_pretty(&env).unwrap_or_default();
+                let _ = self.state.platform.clipboard_write_text(&json);
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.sync_local_json = json;
+                }
+                set_toast(self, "Exported sync JSON (also copied to clipboard)".into());
+                Task::none()
+            }
+            DashboardMessage::SyncRemoteChanged(v) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.sync_remote_json = v;
+                }
+                Task::none()
+            }
+            DashboardMessage::MergeSyncRemote => {
+                let (acct, raw) = match self.windows.get(&win_id) {
+                    Some(WindowKind::Dashboard(d)) => {
+                        (d.sync_account.clone(), d.sync_remote_json.clone())
+                    }
+                    _ => return Task::none(),
+                };
+                match serde_json::from_str::<CloudSyncEnvelope>(&raw) {
+                    Ok(remote) => {
+                        let cfg = self.state.settings.read().clone();
+                        let local = extract_sync_envelope(
+                            acct,
+                            self.state.platform.platform_name(),
+                            &cfg,
+                            1,
+                        );
+                        let merged = merge_sync_envelopes(&local, &remote);
+                        let msg = format!(
+                            "Merged: {} applied, {} conflict(s)",
+                            merged.applied_remote_fields.len(),
+                            merged.conflicts.len()
+                        );
+                        if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                            d.sync_merge = Some(merged);
+                        }
+                        set_toast(self, msg);
+                    }
+                    Err(e) => set_toast(self, format!("Invalid remote JSON: {e}")),
+                }
+                Task::none()
+            }
+            DashboardMessage::ApplySyncMerged => {
+                let env = match self.windows.get(&win_id) {
+                    Some(WindowKind::Dashboard(d)) => {
+                        d.sync_merge.as_ref().map(|m| m.merged.clone())
+                    }
+                    _ => return Task::none(),
+                };
+                if let Some(env) = env {
+                    let mut cfg = self.state.settings.read().clone();
+                    apply_sync_envelope(&mut cfg, &env);
+                    if let Ok(saved) = ops::save_settings(&self.state, cfg) {
+                        if let Some(ref mut hk) = self.hotkeys {
+                            hk.apply_shortcuts(&saved.shortcuts);
+                        }
+                        self.sync_language_everywhere(&saved.language);
+                        self.refresh_open_dashboard();
+                        set_toast(self, "Applied merged sync settings".into());
+                    }
+                }
+                Task::none()
+            }
+
+            // Settings edits
+            DashboardMessage::ScCaptureChanged(v) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.settings.shortcuts.capture = v;
+                }
+                Task::none()
+            }
+            DashboardMessage::ScCaptureCopyChanged(v) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.settings.shortcuts.capture_and_copy = v;
+                }
+                Task::none()
+            }
+            DashboardMessage::ScPinClipChanged(v) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.settings.shortcuts.pin_clipboard = v;
+                }
+                Task::none()
+            }
+            DashboardMessage::ScRestoreChanged(v) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.settings.shortcuts.restore_last_closed = v;
+                }
+                Task::none()
+            }
+            DashboardMessage::ScToggleChanged(v) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.settings.shortcuts.toggle_pins_visibility = v;
+                }
+                Task::none()
+            }
+            DashboardMessage::DefaultFormatSelected(fmt) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.settings.default_export_format = fmt;
+                }
+                Task::none()
+            }
+            DashboardMessage::JpegQualityChanged(q) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.settings.jpeg_quality = q;
+                }
+                Task::none()
+            }
+            DashboardMessage::PinOpacityChanged(op) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.settings.default_pin_opacity = op as f64 / 100.0;
+                }
+                Task::none()
+            }
+            DashboardMessage::RestoreStartupToggled(b) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.settings.restore_pins_on_startup = b;
+                }
+                Task::none()
+            }
+            DashboardMessage::ArrowNoteToggled(b) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.settings.arrow_double_click_note = b;
+                }
+                Task::none()
+            }
+            DashboardMessage::PinSelMenuToggled(b) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.settings.pin_text_selection_menu = b;
+                }
+                Task::none()
+            }
+            DashboardMessage::GesturesEnabledToggled(b) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.settings.global_mouse_gestures.enabled = b;
+                }
+                Task::none()
+            }
+            DashboardMessage::GesturesIgnoreChanged(v) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.gestures_ignore_text = v;
+                }
+                Task::none()
+            }
+            DashboardMessage::AiModeSelected(m) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.settings.ai_provider.mode = m;
+                }
+                Task::none()
+            }
+            DashboardMessage::AiUrlChanged(v) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.settings.ai_provider.endpoint_url = v;
+                }
+                Task::none()
+            }
+            DashboardMessage::AiModelChanged(v) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.settings.ai_provider.model = v;
+                }
+                Task::none()
+            }
+            DashboardMessage::AiKeyChanged(v) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.settings.ai_provider.api_key = v;
+                }
+                Task::none()
+            }
+            DashboardMessage::SaveSettings => {
+                let updated = match self.windows.get(&win_id) {
+                    Some(WindowKind::Dashboard(d)) => {
+                        let mut cfg = d.settings.clone();
+                        cfg.global_mouse_gestures.ignored_apps = d
+                            .gestures_ignore_text
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        cfg
+                    }
+                    _ => return Task::none(),
+                };
+                match ops::save_settings(&self.state, updated) {
+                    Ok(saved) => {
+                        if let Some(ref mut hk) = self.hotkeys {
+                            hk.apply_shortcuts(&saved.shortcuts);
+                        }
+                        self.sync_language_everywhere(&saved.language);
+                        set_toast(
+                            self,
+                            tr(&saved.language, "设置已保存并生效", "Settings saved").into(),
+                        );
+                    }
+                    Err(e) => set_toast(self, e),
+                }
+                Task::none()
+            }
+        }
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::NativeSignal(sig) => match sig {
+                NativeSignal::TrayCapture => self.update(Message::StartCapture {
+                    capture_and_copy: false,
+                    delay_seconds: 0,
+                }),
+                NativeSignal::TrayCaptureAndCopy => self.update(Message::StartCapture {
+                    capture_and_copy: true,
+                    delay_seconds: 0,
+                }),
+                NativeSignal::TrayPinClipboard => self.update(Message::PinFromClipboard),
+                NativeSignal::TrayRestoreLastClosed => self.update(Message::RestoreLastClosedPin),
+                NativeSignal::TrayToggleGroupPins => self.update(Message::ToggleGroupVisibility),
+                NativeSignal::TrayToggleDock => self.update(Message::ToggleDock),
+                NativeSignal::TrayToggleLanguage => self.update(Message::ToggleLanguage),
+                NativeSignal::TrayOpenDashboard => self.update(Message::OpenDashboard),
+                NativeSignal::TrayQuit => self.update(Message::Quit),
+                NativeSignal::HotkeyPressed(id) => {
+                    let action = self.hotkeys.as_ref().and_then(|h| h.action_for_id(id));
+                    match action {
+                        Some(HotkeyAction::Capture) => self.update(Message::StartCapture {
+                            capture_and_copy: false,
+                            delay_seconds: 0,
+                        }),
+                        Some(HotkeyAction::CaptureAndCopy) => self.update(Message::StartCapture {
+                            capture_and_copy: true,
+                            delay_seconds: 0,
+                        }),
+                        Some(HotkeyAction::PinClipboard) => self.update(Message::PinFromClipboard),
+                        Some(HotkeyAction::RestoreLastClosed) => {
+                            self.update(Message::RestoreLastClosedPin)
+                        }
+                        Some(HotkeyAction::TogglePinsVisibility) => {
+                            self.update(Message::ToggleGroupVisibility)
+                        }
+                        None => Task::none(),
+                    }
+                }
+            },
+
+            Message::StartCapture {
+                capture_and_copy,
+                delay_seconds,
+            } => {
+                let had_overlay = self.overlay_window_id.is_some();
+                let close_task = self.close_overlay_window();
+                self.committing = false;
+
+                let generation = self.state.next_capture_generation();
+                let app_state = Arc::clone(&self.state);
+
+                let capture_task = Task::perform(
+                    async move {
+                        let (tx, rx) = iced::futures::channel::oneshot::channel();
+                        std::thread::spawn(move || {
+                            if delay_seconds > 0 {
+                                std::thread::sleep(Duration::from_secs(
+                                    delay_seconds.min(15) as u64
+                                ));
+                            } else if had_overlay {
+                                std::thread::sleep(Duration::from_millis(35));
+                            }
+                            let started_at = Instant::now();
+                            let res = capture_desktop_bundle(
+                                app_state.platform.as_ref(),
+                                capture_and_copy,
+                                started_at,
+                            );
+                            let _ = tx.send(res);
+                        });
+                        rx.await
+                            .unwrap_or_else(|_| Err("capture worker cancelled".to_string()))
+                    },
+                    move |result| Message::CaptureWorkerFinished { generation, result },
+                );
+
+                Task::batch([close_task, capture_task])
+            }
+
+            Message::CaptureWorkerFinished { generation, result } => {
+                let bundle = match result {
+                    Ok(b) => b,
+                    Err(err) => {
+                        warn!(error = %err, "desktop capture failed");
+                        return Task::none();
+                    }
+                };
+
+                let session_snapshot = bundle.session.clone();
+                let Some(prepared) =
+                    install_capture_bundle_if_current(&self.state, generation, bundle)
+                else {
+                    info!(generation, "discarded stale capture result");
+                    return Task::none();
+                };
+
+                let language = self.state.settings.read().language.clone();
+                let overlay_state = OverlayViewState::from_session(
+                    Arc::clone(&self.state),
+                    &session_snapshot,
+                    prepared.generation,
+                    prepared.physical_bounds,
+                    prepared.capture_and_copy,
+                    language,
+                );
+
+                let settings = build_overlay_window_settings(
+                    prepared.virtual_bounds,
+                    prepared.physical_bounds,
+                );
+                let (win_id, open_task) = window::open(settings);
+                self.overlay_window_id = Some(win_id);
+                self.windows
+                    .insert(win_id, WindowKind::Overlay(Box::new(overlay_state)));
+
+                open_task.map(Message::OverlayWindowOpened)
+            }
+
+            Message::OverlayWindowOpened(win_id) => {
+                if self.overlay_window_id != Some(win_id) {
+                    return window::close(win_id);
+                }
+                let Some(ov) = self.active_overlay() else {
+                    return Task::none();
+                };
+                if ov.generation != self.state.current_capture_generation() {
+                    return self.close_overlay_window();
+                }
+                let phys_bounds = ov.physical_bounds;
+                let session_id = ov.session_id.clone();
+                let app_state = Arc::clone(&self.state);
+
+                let pos_task = window::run(win_id, move |win| {
+                    #[cfg(target_os = "windows")]
+                    {
+                        if let Ok(handle) = win.window_handle() {
+                            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                                if let Err(err) = app_state
+                                    .platform
+                                    .position_overlay_window(win32.hwnd.get(), phys_bounds)
+                                {
+                                    warn!(error = %err, "Win32 position_overlay_window failed");
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        let _ = (win, phys_bounds);
+                    }
+                    let _ = record_capture_window_ready(&app_state, &session_id);
+                    win_id
+                })
+                .map(Message::OverlayPositioned);
+
+                Task::batch([pos_task, window::gain_focus(win_id)])
+            }
+
+            Message::OverlayPositioned(win_id) => {
+                if let Some(WindowKind::Overlay(ov)) = self.windows.get_mut(&win_id) {
+                    ov.bg_cache.clear();
+                }
+                let size_task =
+                    window::size(win_id).map(move |sz| Message::WindowResized(win_id, sz));
+                Task::batch([size_task, window::gain_focus(win_id)])
+            }
+
+            Message::WindowResized(win_id, size) => {
+                if let Some(WindowKind::Overlay(ov)) = self.windows.get_mut(&win_id) {
+                    if size.width > 1.0 && size.height > 1.0 {
+                        ov.viewport_size = size;
+                        ov.bg_cache.clear();
+                    }
+                }
+                Task::none()
+            }
+
+            Message::WindowMoved(win_id, pos) => {
+                if let Some(WindowKind::Pin(pv)) = self.windows.get_mut(&win_id) {
+                    let pid = pv.pin.id.clone();
+                    if let Ok(updated) = ops::update_pin_geometry(
+                        &self.state,
+                        &pid,
+                        Some(pos.x as f64),
+                        Some(pos.y as f64),
+                        None,
+                        None,
+                    ) {
+                        pv.pin = updated;
+                    }
+                }
+                Task::none()
+            }
+
+            Message::Overlay(win_id, ev) => self.handle_overlay_message(win_id, ev),
+
+            Message::UiControlProbeFinished { generation, rect } => {
+                if let Some(ov) = self.active_overlay_mut() {
+                    if ov.generation == generation && ov.control_snap_enabled {
+                        ov.snapped_control_rect = rect;
+                    }
+                }
+                Task::none()
+            }
+
+            Message::RequestOverlaySaveAs => {
+                if self.committing {
+                    return Task::none();
+                }
+                let has_selection = self
+                    .active_overlay()
+                    .and_then(|ov| ov.effective_selection_bounds())
+                    .map(|s| s.width >= 2.0 && s.height >= 2.0)
+                    .unwrap_or(false);
+                if !has_selection {
+                    return Task::none();
+                }
+                Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_file_name(format!(
+                                "pxpaste-{}.png",
+                                chrono::Utc::now().timestamp_millis()
+                            ))
+                            .add_filter("PNG Image", &["png"])
+                            .add_filter("JPEG Image", &["jpg", "jpeg"])
+                            .add_filter("WebP Image", &["webp"])
+                            .add_filter("TIFF Image", &["tiff", "tif"])
+                            .save_file()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    Message::OverlaySavePathPicked,
+                )
+            }
+
+            Message::OverlaySavePathPicked(Some(path)) => {
+                self.dispatch_commit(CommitAction::Save, Some(path.display().to_string()))
+            }
+
+            Message::OverlaySavePathPicked(None) => Task::none(),
+
+            Message::CommitFinished(res) => {
+                self.committing = false;
+                match res {
+                    Ok(outcome) => {
+                        self.refresh_open_dashboard();
+                        if let Some(pin) = outcome.pin {
+                            return self.open_pin_window(pin);
+                        }
+                        if outcome.restore_focus {
+                            if let Some(hwnd) = outcome.previous_foreground_window {
+                                self.state.platform.restore_foreground_window(hwnd);
+                            }
+                        }
+                    }
+                    Err(err) => warn!(error = %err, "capture commit failed"),
+                }
+                Task::none()
+            }
+
+            Message::CancelCapture => {
+                self.committing = false;
+                let close_task = self.close_overlay_window();
+                if let Some(hwnd) = cancel_capture_session(&self.state) {
+                    self.state.platform.restore_foreground_window(hwnd);
+                }
+                close_task
+            }
+
+            // Pin window events
+            Message::PinWindowOpened(win_id, pin_id) => {
+                let ct = self
+                    .windows
+                    .get(&win_id)
+                    .and_then(|wk| match wk {
+                        WindowKind::Pin(p) if p.pin.id == pin_id => Some(p.pin.click_through),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
+                if ct {
+                    self.apply_pin_passthrough(win_id, true)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::Pin(win_id, msg) => self.handle_pin_message(win_id, msg),
+            Message::PinOcrFinished(win_id, res) => {
+                if let Some(WindowKind::Pin(pv)) = self.windows.get_mut(&win_id) {
+                    match res {
+                        Ok(data) => {
+                            let count = data.lines.len();
+                            pv.ocr_data = Some(data);
+                            let msg = format!(
+                                "OCR: {count} {}",
+                                tr(
+                                    &pv.language,
+                                    "行 — 拖动划选文字",
+                                    "line(s) — drag to select"
+                                )
+                            );
+                            pv.show_hud(msg);
+                        }
+                        Err(e) => {
+                            pv.ocr_select_mode = false;
+                            pv.show_hud(format!("OCR error: {e}"));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::PinSavePathPicked(win_id, as_pdf, Some(path)) => {
+                let doc_id = self.windows.get(&win_id).and_then(|wk| match wk {
+                    WindowKind::Pin(p) => match &p.pin.content {
+                        PinContent::Image { document_id, .. } => Some(document_id.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                if let Some(did) = doc_id {
+                    let msg = if as_pdf {
+                        match ops::export_document_pdf(
+                            &self.state,
+                            &did,
+                            &path,
+                            PdfPagePreset::A4,
+                            24.0,
+                        ) {
+                            Ok(s) => format!("PDF ({}p)", s.page_count),
+                            Err(e) => e,
+                        }
+                    } else {
+                        match ops::save_document_to_file(&self.state, &did, &path, None) {
+                            Ok(_) => "Saved".into(),
+                            Err(e) => e,
+                        }
+                    };
+                    if let Some(WindowKind::Pin(pv)) = self.windows.get_mut(&win_id) {
+                        pv.show_hud(msg);
+                    }
+                }
+                Task::none()
+            }
+            Message::PinSavePathPicked(_, _, None) => Task::none(),
+            Message::PinFromClipboard => match ops::pin_from_clipboard(&self.state) {
+                Ok(pin) => {
+                    let t = self.open_pin_window(pin);
+                    self.refresh_open_dashboard();
+                    t
+                }
+                Err(err) => {
+                    warn!(error = %err, "pin_from_clipboard failed");
+                    Task::none()
+                }
+            },
+            Message::RestoreLastClosedPin => {
+                match ops::restore_last_closed_pin(&self.state, None) {
+                    Ok(pin) => {
+                        let t = self.open_pin_window(pin);
+                        self.refresh_open_dashboard();
+                        t
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "restore_last_closed_pin failed");
+                        Task::none()
+                    }
+                }
+            }
+            Message::ToggleGroupVisibility => {
+                let Ok((hidden, pins)) = ops::toggle_group_visibility(&self.state, None) else {
+                    return Task::none();
+                };
+                let mut tasks = Vec::new();
+                for p in pins {
+                    if hidden {
+                        if let Some(win_id) = self.pin_windows.remove(&p.id) {
+                            self.windows.remove(&win_id);
+                            tasks.push(window::close(win_id));
+                        }
+                    } else if !p.hidden {
+                        tasks.push(self.open_pin_window(p));
+                    }
+                }
+                self.refresh_open_dashboard();
+                Task::batch(tasks)
+            }
+            Message::LivePinTick => {
+                let live_ids: Vec<(window::Id, String)> = self
+                    .windows
+                    .iter()
+                    .filter_map(|(&wid, wk)| match wk {
+                        WindowKind::Pin(p) if p.is_live_window() => Some((wid, p.pin.id.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                for (wid, pid) in live_ids {
+                    match ops::capture_live_pin_frame(&self.state, &pid) {
+                        Ok(Some(img)) => {
+                            if let Some(WindowKind::Pin(pv)) = self.windows.get_mut(&wid) {
+                                pv.set_image(img);
+                            }
+                        }
+                        Ok(None) => {
+                            if let Some(WindowKind::Pin(pv)) = self.windows.get_mut(&wid) {
+                                pv.source_closed = true;
+                                let msg = tr(
+                                    &pv.language,
+                                    "源窗口已关闭（画面已冻结）",
+                                    "Source window closed (frozen)",
+                                )
+                                .to_string();
+                                pv.show_hud(msg);
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Task::none()
+            }
+
+            // Dock
+            Message::ToggleDock => {
+                if let Some(did) = self.dock_window_id.take() {
+                    self.windows.remove(&did);
+                    let mut cfg = self.state.settings.read().clone();
+                    cfg.show_floating_dock = false;
+                    let _ = ops::save_settings(&self.state, cfg);
+                    self.refresh_open_dashboard();
+                    window::close(did)
+                } else {
+                    let mut cfg = self.state.settings.read().clone();
+                    cfg.show_floating_dock = true;
+                    let _ = ops::save_settings(&self.state, cfg);
+                    let t = self.open_dock_window();
+                    self.refresh_open_dashboard();
+                    t
+                }
+            }
+            Message::Dock(win_id, dmsg) => match dmsg {
+                DockMessage::StartDrag => window::drag(win_id),
+                DockMessage::Capture => self.update(Message::StartCapture {
+                    capture_and_copy: false,
+                    delay_seconds: 0,
+                }),
+                DockMessage::PinClipboard => self.update(Message::PinFromClipboard),
+                DockMessage::RestoreLastClosed => self.update(Message::RestoreLastClosedPin),
+                DockMessage::OpenDashboard => self.update(Message::OpenDashboard),
+                DockMessage::HideDock => self.update(Message::ToggleDock),
+            },
+
+            // Dashboard
+            Message::OpenDashboard => {
+                if let Some(id) = self.dashboard_window_id {
+                    self.refresh_open_dashboard();
+                    return window::gain_focus(id);
+                }
+                let dash_state = self.build_dashboard_state();
+                let settings = window::Settings {
+                    size: Size::new(1020.0, 720.0),
+                    min_size: Some(Size::new(820.0, 560.0)),
+                    position: window::Position::Centered,
+                    visible: true,
+                    resizable: true,
+                    decorations: true,
+                    exit_on_close_request: false,
+                    ..window::Settings::default()
+                };
+                let (win_id, open_task) = window::open(settings);
+                self.dashboard_window_id = Some(win_id);
+                self.windows
+                    .insert(win_id, WindowKind::Dashboard(Box::new(dash_state)));
+                open_task.discard()
+            }
+            Message::Dashboard(win_id, dmsg) => self.handle_dashboard_message(win_id, dmsg),
+            Message::DashboardSavePathPicked(did, Some(path)) => {
+                let res = ops::save_document_to_file(&self.state, &did, &path, None);
+                if let Some(dash_id) = self.dashboard_window_id {
+                    if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&dash_id) {
+                        d.toast = Some(match res {
+                            Ok(b) => format!("Saved ({:.1} KB)", b as f64 / 1024.0),
+                            Err(e) => e,
+                        });
+                    }
+                }
+                Task::none()
+            }
+            Message::DashboardSavePathPicked(_, None) => Task::none(),
+            Message::DashboardStudioResult(msg) => {
+                if !msg.is_empty() {
+                    if let Some(dash_id) = self.dashboard_window_id {
+                        if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&dash_id) {
+                            d.toast = Some(msg);
+                        }
+                    }
+                }
+                Task::none()
+            }
+
+            // Longshot
+            Message::StartLongshot(region) => {
+                let close_task = self.close_overlay_window();
+                let _ = cancel_capture_session(&self.state);
+                std::thread::sleep(Duration::from_millis(45));
+                match ops::start_long_screenshot(
+                    &self.state,
+                    region,
+                    StitchDirection::Vertical,
+                    true,
+                ) {
+                    Ok((upd, preview)) => {
+                        let lang = self.state.settings.read().language.clone();
+                        let ls_state = LongshotViewState::new(lang, true, preview, &upd);
+                        if let Some(old_id) = self.longshot_window_id.take() {
+                            self.windows.remove(&old_id);
+                            let _ = window::close::<Message>(old_id);
+                        }
+                        let settings = window::Settings {
+                            size: Size::new(500.0, 680.0),
+                            position: window::Position::Specific(Point::new(60.0, 60.0)),
+                            level: window::Level::AlwaysOnTop,
+                            exit_on_close_request: false,
+                            ..window::Settings::default()
+                        };
+                        let (win_id, open_task) = window::open(settings);
+                        self.longshot_window_id = Some(win_id);
+                        self.windows
+                            .insert(win_id, WindowKind::Longshot(Box::new(ls_state)));
+                        Task::batch([close_task, open_task.discard()])
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "start_long_screenshot failed");
+                        close_task
+                    }
+                }
+            }
+            Message::Longshot(win_id, lmsg) => {
+                if self.longshot_window_id != Some(win_id) {
+                    return Task::none();
+                }
+                match lmsg {
+                    LongshotMessage::CaptureStep => {
+                        let app_state = Arc::clone(&self.state);
+                        Task::perform(
+                            async move {
+                                let (tx, rx) = iced::futures::channel::oneshot::channel();
+                                std::thread::spawn(move || {
+                                    let r = ops::capture_long_screenshot_step(&app_state, None);
+                                    let _ = tx.send(r);
+                                });
+                                rx.await
+                                    .unwrap_or_else(|_| Err("longshot step aborted".into()))
+                            },
+                            Message::LongshotStepFinished,
+                        )
+                    }
+                    LongshotMessage::ToggleAutoScroll => {
+                        if let Some(WindowKind::Longshot(ls)) = self.windows.get_mut(&win_id) {
+                            ls.auto_scrolling = !ls.auto_scrolling;
+                        }
+                        Task::none()
+                    }
+                    LongshotMessage::ToggleRollback(enabled) => {
+                        ops::set_long_screenshot_rollback(&self.state, enabled);
+                        if let Some(WindowKind::Longshot(ls)) = self.windows.get_mut(&win_id) {
+                            ls.rollback_enabled = enabled;
+                        }
+                        Task::none()
+                    }
+                    LongshotMessage::FinishPin => {
+                        let close_t = self.close_longshot_window();
+                        match ops::finish_long_screenshot(&self.state, "pin", None, None) {
+                            Ok((_, Some(pin))) => {
+                                let open_p = self.open_pin_window(pin);
+                                self.refresh_open_dashboard();
+                                Task::batch([close_t, open_p])
+                            }
+                            _ => {
+                                self.refresh_open_dashboard();
+                                close_t
+                            }
+                        }
+                    }
+                    LongshotMessage::FinishCopy => {
+                        let close_t = self.close_longshot_window();
+                        let _ = ops::finish_long_screenshot(&self.state, "copy", None, None);
+                        self.refresh_open_dashboard();
+                        close_t
+                    }
+                    LongshotMessage::FinishSavePng => Task::perform(
+                        async move {
+                            rfd::AsyncFileDialog::new()
+                                .set_file_name(format!(
+                                    "pxpaste-long-{}.png",
+                                    chrono::Utc::now().timestamp_millis()
+                                ))
+                                .add_filter("PNG Image", &["png"])
+                                .save_file()
+                                .await
+                                .map(|h| h.path().to_path_buf())
+                        },
+                        |p| Message::LongshotSavePathPicked("save".into(), p),
+                    ),
+                    LongshotMessage::FinishSavePdf => Task::perform(
+                        async move {
+                            rfd::AsyncFileDialog::new()
+                                .set_file_name(format!(
+                                    "pxpaste-long-{}.pdf",
+                                    chrono::Utc::now().timestamp_millis()
+                                ))
+                                .add_filter("PDF Document", &["pdf"])
+                                .save_file()
+                                .await
+                                .map(|h| h.path().to_path_buf())
+                        },
+                        |p| Message::LongshotSavePathPicked("pdf".into(), p),
+                    ),
+                    LongshotMessage::Cancel => {
+                        ops::cancel_long_screenshot(&self.state);
+                        self.close_longshot_window()
+                    }
+                }
+            }
+            Message::LongshotAutoTick => {
+                let app_state = Arc::clone(&self.state);
+                Task::perform(
+                    async move {
+                        let (tx, rx) = iced::futures::channel::oneshot::channel();
+                        std::thread::spawn(move || {
+                            let r = ops::capture_long_screenshot_step(&app_state, Some(-360));
+                            let _ = tx.send(r);
+                        });
+                        rx.await
+                            .unwrap_or_else(|_| Err("auto-scroll aborted".into()))
+                    },
+                    Message::LongshotStepFinished,
+                )
+            }
+            Message::LongshotStepFinished(res) => {
+                if let Some(wid) = self.longshot_window_id {
+                    if let Some(WindowKind::Longshot(ls)) = self.windows.get_mut(&wid) {
+                        match res {
+                            Ok((upd, preview)) => {
+                                let ended = ls.auto_scrolling
+                                    && upd.status == StitchFrameStatus::DuplicateIgnored;
+                                if ended {
+                                    ls.auto_scrolling = false;
+                                }
+                                ls.apply_update(&upd, preview, ended);
+                            }
+                            Err(e) => {
+                                ls.auto_scrolling = false;
+                                ls.status_text = e;
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::LongshotSavePathPicked(action, Some(path)) => {
+                let close_t = self.close_longshot_window();
+                let _ = ops::finish_long_screenshot(
+                    &self.state,
+                    &action,
+                    Some(&path),
+                    Some(PdfPagePreset::A4),
+                );
+                self.refresh_open_dashboard();
+                close_t
+            }
+            Message::LongshotSavePathPicked(_, None) => Task::none(),
+
+            // Recorder
+            Message::StartRecordingRegion(region) => {
+                let close_t = self.close_overlay_window();
+                let _ = cancel_capture_session(&self.state);
+                let _ = ops::start_recording(
+                    &self.state,
+                    region,
+                    15,
+                    false,
+                    false,
+                    InputOverlayConfig::default(),
+                );
+                self.refresh_open_dashboard();
+                close_t
+            }
+            Message::StopRecordingNow => match ops::stop_recording(&self.state) {
+                Ok(summary) => {
+                    self.refresh_open_dashboard();
+                    self.update(Message::OpenRecorderWith(summary))
+                }
+                Err(e) => {
+                    warn!(error = %e, "stop_recording failed");
+                    Task::none()
+                }
+            },
+            Message::OpenRecorderWith(summary) => {
+                let first = ops::get_recording_frame(&self.state, 0, true).ok();
+                let lang = self.state.settings.read().language.clone();
+                let rec_state = RecorderViewState::new(lang, summary, first);
+                if let Some(existing) = self.recorder_window_id {
+                    self.windows
+                        .insert(existing, WindowKind::Recorder(Box::new(rec_state)));
+                    return window::gain_focus(existing);
+                }
+                let settings = window::Settings {
+                    size: Size::new(860.0, 640.0),
+                    position: window::Position::Centered,
+                    exit_on_close_request: false,
+                    ..window::Settings::default()
+                };
+                let (win_id, open_task) = window::open(settings);
+                self.recorder_window_id = Some(win_id);
+                self.windows
+                    .insert(win_id, WindowKind::Recorder(Box::new(rec_state)));
+                open_task.discard()
+            }
+            Message::Recorder(win_id, rmsg) => {
+                if self.recorder_window_id != Some(win_id) {
+                    return Task::none();
+                }
+                let Some(WindowKind::Recorder(rv)) = self.windows.get_mut(&win_id) else {
+                    return Task::none();
+                };
+                match rmsg {
+                    RecorderMessage::TogglePlay => {
+                        rv.playing = !rv.playing;
+                        if rv.playing
+                            && (rv.current_idx < rv.in_idx || rv.current_idx >= rv.out_idx)
+                        {
+                            rv.current_idx = rv.in_idx;
+                        }
+                        Task::none()
+                    }
+                    RecorderMessage::ScrubChanged(idx) => {
+                        rv.playing = false;
+                        if let Ok(img) =
+                            ops::get_recording_frame(&self.state, idx, rv.apply_overlays)
+                        {
+                            rv.set_frame(idx, img);
+                        }
+                        Task::none()
+                    }
+                    RecorderMessage::TrimInChanged(idx) => {
+                        rv.in_idx = idx.min(rv.out_idx);
+                        if let Ok(img) =
+                            ops::get_recording_frame(&self.state, rv.in_idx, rv.apply_overlays)
+                        {
+                            rv.set_frame(rv.in_idx, img);
+                        }
+                        Task::none()
+                    }
+                    RecorderMessage::TrimOutChanged(idx) => {
+                        rv.out_idx = idx.max(rv.in_idx);
+                        if let Ok(img) =
+                            ops::get_recording_frame(&self.state, rv.out_idx, rv.apply_overlays)
+                        {
+                            rv.set_frame(rv.out_idx, img);
+                        }
+                        Task::none()
+                    }
+                    RecorderMessage::ToggleOverlays(en) => {
+                        rv.apply_overlays = en;
+                        if let Ok(img) = ops::get_recording_frame(&self.state, rv.current_idx, en) {
+                            rv.set_frame(rv.current_idx, img);
+                        }
+                        Task::none()
+                    }
+                    RecorderMessage::ExportFormat(fmt) => {
+                        rv.playing = false;
+                        let ext = fmt.clone();
+                        Task::perform(
+                            async move {
+                                rfd::AsyncFileDialog::new()
+                                    .set_file_name(format!(
+                                        "pxpaste-rec-{}.{ext}",
+                                        chrono::Utc::now().timestamp_millis()
+                                    ))
+                                    .add_filter(ext.to_uppercase(), &[ext.as_str()])
+                                    .save_file()
+                                    .await
+                                    .map(|h| h.path().to_path_buf())
+                            },
+                            move |p| Message::RecorderExportPicked(fmt.clone(), p),
+                        )
+                    }
+                }
+            }
+            Message::RecorderPlayTick => {
+                if let Some(wid) = self.recorder_window_id {
+                    if let Some(WindowKind::Recorder(rv)) = self.windows.get_mut(&wid) {
+                        let next = if rv.current_idx + 1 > rv.out_idx {
+                            rv.in_idx
+                        } else {
+                            rv.current_idx + 1
+                        };
+                        if let Ok(img) =
+                            ops::get_recording_frame(&self.state, next, rv.apply_overlays)
+                        {
+                            rv.set_frame(next, img);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::RecorderExportPicked(fmt, Some(path)) => {
+                if let Some(wid) = self.recorder_window_id {
+                    if let Some(WindowKind::Recorder(rv)) = self.windows.get_mut(&wid) {
+                        let trim = rv.trim_range_ms();
+                        let res = ops::export_recording(
+                            &self.state,
+                            &fmt,
+                            Some(trim),
+                            &path,
+                            rv.apply_overlays,
+                        );
+                        rv.export_status = match res {
+                            Ok(b) => {
+                                format!("Exported {:.1} KB → {}", b as f64 / 1024.0, path.display())
+                            }
+                            Err(e) => format!("Export error: {e}"),
+                        };
+                    }
+                }
+                Task::none()
+            }
+            Message::RecorderExportPicked(_, None) => Task::none(),
+
+            // Keyboard handling
+            Message::KeyPressed { key, modifiers } => {
+                if self.overlay_window_id.is_some() {
+                    return self.handle_overlay_key(key, modifiers);
+                }
+                if let Some(ls_id) = self.longshot_window_id {
+                    match key.as_ref() {
+                        keyboard::Key::Named(keyboard::key::Named::Space) => {
+                            return self
+                                .update(Message::Longshot(ls_id, LongshotMessage::CaptureStep));
+                        }
+                        keyboard::Key::Named(keyboard::key::Named::Escape) => {
+                            return self.update(Message::Longshot(ls_id, LongshotMessage::Cancel));
+                        }
+                        _ => {}
+                    }
+                }
+                Task::none()
+            }
+
+            Message::WindowClosed(win_id) => {
+                let removed = self.windows.remove(&win_id);
+                if self.overlay_window_id == Some(win_id) {
+                    self.overlay_window_id = None;
+                    if !self.committing {
+                        if let Some(hwnd) = cancel_capture_session(&self.state) {
+                            self.state.platform.restore_foreground_window(hwnd);
+                        }
+                    }
+                } else if self.dock_window_id == Some(win_id) {
+                    self.dock_window_id = None;
+                } else if self.dashboard_window_id == Some(win_id) {
+                    self.dashboard_window_id = None;
+                } else if self.longshot_window_id == Some(win_id) {
+                    self.longshot_window_id = None;
+                    ops::cancel_long_screenshot(&self.state);
+                } else if self.recorder_window_id == Some(win_id) {
+                    self.recorder_window_id = None;
+                } else if let Some(WindowKind::Pin(pv)) = removed {
+                    self.pin_windows.remove(&pv.pin.id);
+                    let _ = ops::close_pin_record(&self.state, &pv.pin.id);
+                    self.refresh_open_dashboard();
+                }
+                Task::none()
+            }
+
+            Message::ToggleLanguage => {
+                let mut settings = self.state.settings.read().clone();
+                settings.language = if normalize_language(&settings.language) == "en-US" {
+                    "zh-CN".to_string()
+                } else {
+                    "en-US".to_string()
+                };
+                if let Ok(saved) = ops::save_settings(&self.state, settings) {
+                    self.sync_language_everywhere(&saved.language);
+                }
+                Task::none()
+            }
+
+            Message::Quit => iced::exit(),
+        }
+    }
+
+    fn close_longshot_window(&mut self) -> Task<Message> {
+        if let Some(wid) = self.longshot_window_id.take() {
+            self.windows.remove(&wid);
+            return window::close(wid);
+        }
+        Task::none()
+    }
+
+    fn handle_overlay_key(
+        &mut self,
+        key: keyboard::Key,
+        modifiers: keyboard::Modifiers,
+    ) -> Task<Message> {
+        let inline_open = self
+            .active_overlay()
+            .map(|ov| ov.inline_prompt.is_some())
+            .unwrap_or(false);
+        if inline_open {
+            if matches!(
+                key.as_ref(),
+                keyboard::Key::Named(keyboard::key::Named::Escape)
+            ) {
+                if let Some(ov) = self.active_overlay_mut() {
+                    ov.inline_prompt = None;
+                }
+            }
+            return Task::none();
+        }
+
+        let has_selection = self
+            .active_overlay()
+            .and_then(|ov| ov.effective_selection_bounds())
+            .is_some();
+
+        match key.as_ref() {
+            keyboard::Key::Named(keyboard::key::Named::Escape) => {
+                self.update(Message::CancelCapture)
+            }
+            keyboard::Key::Named(keyboard::key::Named::Shift) => {
+                if let Some(ov) = self.active_overlay_mut() {
+                    ov.color_as_rgb = !ov.color_as_rgb;
+                }
+                Task::none()
+            }
+            keyboard::Key::Named(keyboard::key::Named::Tab) if !has_selection => {
+                if let Some(ov) = self.active_overlay_mut() {
+                    ov.control_snap_enabled = !ov.control_snap_enabled;
+                    ov.snapped_control_rect = None;
+                }
+                Task::none()
+            }
+            keyboard::Key::Named(keyboard::key::Named::Enter) => {
+                if let Some(ov) = self.active_overlay_mut() {
+                    if ov.active_tool == OverlayTool::Polygon
+                        && !ov.polygon_closed
+                        && ov.polygon_points.len() >= 3
+                    {
+                        ov.polygon_closed = true;
+                        ov.recompute_polygon_selection();
+                        ov.active_tool = OverlayTool::Select;
+                        return Task::none();
+                    }
+                }
+                if has_selection {
+                    self.dispatch_commit(CommitAction::Copy, None)
+                } else {
+                    Task::none()
+                }
+            }
+            keyboard::Key::Character("c") | keyboard::Key::Character("C")
+                if modifiers.command() && has_selection =>
+            {
+                self.dispatch_commit(CommitAction::Copy, None)
+            }
+            keyboard::Key::Character("c") | keyboard::Key::Character("C")
+                if !modifiers.command() && !has_selection =>
+            {
+                if let Some(color_str) = self
+                    .active_overlay()
+                    .and_then(|ov| ov.sampled_color_string())
+                {
+                    let _ = self.state.platform.clipboard_write_text(&color_str);
+                    if let Some(ov) = self.active_overlay_mut() {
+                        let msg = if ov.is_en() {
+                            format!("Copied {color_str}")
+                        } else {
+                            format!("已复制 {color_str}")
+                        };
+                        ov.copied_color_feedback = Some((msg, Instant::now()));
+                    }
+                }
+                Task::none()
+            }
+            keyboard::Key::Character("p") | keyboard::Key::Character("P")
+                if !modifiers.command() && !has_selection =>
+            {
+                if let Some(pt) = self.active_overlay().and_then(|ov| ov.cursor_logical) {
+                    if let Some(c) = self.active_overlay().and_then(|ov| {
+                        pxpaste_core::geometry::sample_pixel_at_logical_point(&ov.snapshots, pt)
+                    }) {
+                        let cancel_t = self.update(Message::CancelCapture);
+                        if let Ok(pin) = ops::pin_color(&self.state, c.r, c.g, c.b) {
+                            let open_t = self.open_pin_window(pin);
+                            self.refresh_open_dashboard();
+                            return Task::batch([cancel_t, open_t]);
+                        }
+                        return cancel_t;
+                    }
+                }
+                Task::none()
+            }
+            keyboard::Key::Character("s") | keyboard::Key::Character("S")
+                if modifiers.command() && has_selection =>
+            {
+                self.update(Message::RequestOverlaySaveAs)
+            }
+            keyboard::Key::Character("t") | keyboard::Key::Character("T")
+                if !modifiers.command() && has_selection =>
+            {
+                self.dispatch_commit(CommitAction::Pin, None)
+            }
+            keyboard::Key::Character("r") | keyboard::Key::Character("R")
+                if !modifiers.command() && !has_selection =>
+            {
+                let hist = self.state.storage.lock().list_region_history(1);
+                if let Ok(hist) = hist {
+                    if let Some(entry) = hist.first() {
+                        if let Some(ov) = self.active_overlay_mut() {
+                            ov.selection = Some(entry.bounds);
+                            ov.start_point =
+                                PointF64::new(entry.bounds.x + 1.0, entry.bounds.y + 1.0);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            keyboard::Key::Character("z") | keyboard::Key::Character("Z")
+                if modifiers.command() =>
+            {
+                if let Some(ov) = self.active_overlay_mut() {
+                    if modifiers.shift() {
+                        ov.annotations.redo();
+                    } else {
+                        ov.annotations.undo();
+                    }
+                }
+                Task::none()
+            }
+            keyboard::Key::Character("y") | keyboard::Key::Character("Y")
+                if modifiers.command() =>
+            {
+                if let Some(ov) = self.active_overlay_mut() {
+                    ov.annotations.redo();
+                }
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn view(&self, window_id: window::Id) -> Element<'_, Message> {
+        let lang = self.state.settings.read().language.clone();
+        match self.windows.get(&window_id) {
+            Some(WindowKind::Overlay(ov)) => {
+                view_overlay(ov).map(move |m| Message::Overlay(window_id, m))
+            }
+            Some(WindowKind::Pin(pv)) => view_pin(pv).map(move |m| Message::Pin(window_id, m)),
+            Some(WindowKind::Dock) => {
+                // Borrow `&str` cleanly via `lang`
+                let lang_static = if normalize_language(&lang) == "en-US" {
+                    "en-US"
+                } else {
+                    "zh-CN"
+                };
+                view_dock(lang_static).map(move |m| Message::Dock(window_id, m))
+            }
+            Some(WindowKind::Dashboard(d)) => {
+                view_dashboard(d).map(move |m| Message::Dashboard(window_id, m))
+            }
+            Some(WindowKind::Longshot(ls)) => {
+                view_longshot(ls).map(move |m| Message::Longshot(window_id, m))
+            }
+            Some(WindowKind::Recorder(rv)) => {
+                view_recorder(rv).map(move |m| Message::Recorder(window_id, m))
+            }
+            None => container(Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+        }
+    }
+}
+
+fn build_overlay_window_settings(
+    virtual_bounds: LogicalRect,
+    _phys_bounds: PhysicalRect,
+) -> window::Settings {
+    #[cfg(target_os = "windows")]
+    let platform_specific = window::settings::PlatformSpecific {
+        drag_and_drop: false,
+        skip_taskbar: true,
+        undecorated_shadow: false,
+        corner_preference: window::settings::platform::CornerPreference::DoNotRound,
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let platform_specific = window::settings::PlatformSpecific::default();
+
+    window::Settings {
+        size: Size::new(
+            virtual_bounds.width.max(1.0) as f32,
+            virtual_bounds.height.max(1.0) as f32,
+        ),
+        position: window::Position::Specific(Point::new(
+            virtual_bounds.x as f32,
+            virtual_bounds.y as f32,
+        )),
+        visible: true,
+        resizable: false,
+        decorations: false,
+        transparent: false,
+        level: window::Level::AlwaysOnTop,
+        exit_on_close_request: false,
+        platform_specific,
+        ..window::Settings::default()
+    }
+}
+
+fn native_signal_stream() -> impl iced::futures::Stream<Item = NativeSignal> {
+    iced::stream::channel(64, |mut output: mpsc::Sender<NativeSignal>| async move {
+        if let Some(mut rx) = take_signal_receiver() {
+            while let Some(sig) = rx.next().await {
+                let _ = output.try_send(sig);
+            }
+        }
+        std::future::pending::<()>().await;
+    })
+}
+
+fn main() -> iced::Result {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "pxpaste {}\n\
+             Usage:\n  \
+               pxpaste [--capture | --pin-clipboard | --dashboard] [--data-dir <PATH>]\n  \
+               pxpaste --ocr <PNG_PATH> [LANG]\n  \
+               pxpaste --decode-barcode <PNG_PATH>",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    }
+
+    if run_headless_cli_if_requested(&args) {
+        return Ok(());
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let opts = parse_startup_options(&args);
+    iced::daemon(
+        move || DesktopApp::boot(opts.clone()),
+        DesktopApp::update,
+        DesktopApp::view,
+    )
+    .title(DesktopApp::title)
+    .theme(DesktopApp::theme)
+    .subscription(DesktopApp::subscription)
+    .run()
+}

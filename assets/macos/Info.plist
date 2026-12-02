@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>PxPaste requires Screen Recording permission to capture screenshots, long screenshots, and screen recordings.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>PxPaste uses your microphone only when you enable microphone recording during a screen recording session.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>PxPaste uses your camera only when you enable Camera Picture-in-Picture during screen recording.</string>
+</dict>
+</plist>

@@ -1,0 +1,742 @@
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use uuid::Uuid;
+
+use crate::annotation::AnnotationObject;
+use crate::document::{ImageDocument, RgbaImage};
+use crate::geometry::{LogicalRect, RegionHistoryEntry};
+use crate::pin::{HistoryEntry, PinContent, PinGroup, PinItem, DEFAULT_GROUP_ID};
+use crate::settings::AppSettings;
+use crate::{CoreError, CoreResult};
+
+/// SQLite metadata store paired with an atomic file-based blob directory for large images.
+///
+/// Write ordering invariant:
+/// 1. Write image blob to a temporary file inside `blobs/`, flush & sync, then atomically rename.
+/// 2. Commit the SQLite index row referencing that blob filename.
+/// 3. On startup, `gc_orphan_blobs()` removes any unreferenced or leftover temp files.
+pub struct Storage {
+    conn: Connection,
+    blobs_dir: PathBuf,
+}
+
+impl Storage {
+    pub fn open(data_dir: impl AsRef<Path>) -> CoreResult<Self> {
+        let root = data_dir.as_ref();
+        let blobs_dir = root.join("blobs");
+        fs::create_dir_all(&blobs_dir)?;
+
+        let db_path = root.join("pxpaste.db");
+        let conn = Connection::open(&db_path).map_err(|e| CoreError::Storage(e.to_string()))?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let storage = Self { conn, blobs_dir };
+        storage.init_schema()?;
+        storage.ensure_default_group()?;
+        Ok(storage)
+    }
+
+    fn init_schema(&self) -> CoreResult<()> {
+        self.conn
+            .execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS documents (
+                    id TEXT PRIMARY KEY,
+                    blob_name TEXT NOT NULL,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    logical_x REAL NOT NULL,
+                    logical_y REAL NOT NULL,
+                    logical_w REAL NOT NULL,
+                    logical_h REAL NOT NULL,
+                    scale_factor REAL NOT NULL,
+                    revision INTEGER NOT NULL,
+                    annotations_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS pin_groups (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    hidden INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS pins (
+                    id TEXT PRIMARY KEY,
+                    group_id TEXT NOT NULL,
+                    content_json TEXT NOT NULL,
+                    document_id TEXT,
+                    x REAL NOT NULL,
+                    y REAL NOT NULL,
+                    base_width REAL NOT NULL,
+                    base_height REAL NOT NULL,
+                    zoom REAL NOT NULL,
+                    opacity REAL NOT NULL,
+                    click_through INTEGER NOT NULL DEFAULT 0,
+                    hidden INTEGER NOT NULL DEFAULT 0,
+                    closed_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (group_id) REFERENCES pin_groups(id)
+                );
+
+                CREATE TABLE IF NOT EXISTS history_entries (
+                    id TEXT PRIMARY KEY,
+                    document_id TEXT NOT NULL,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    scale_factor REAL NOT NULL,
+                    action TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS region_history (
+                    id TEXT PRIMARY KEY,
+                    x REAL NOT NULL,
+                    y REAL NOT NULL,
+                    width REAL NOT NULL,
+                    height REAL NOT NULL,
+                    label TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                "#,
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))
+    }
+
+    fn ensure_default_group(&self) -> CoreResult<()> {
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM pin_groups WHERE id = ?1",
+                params![DEFAULT_GROUP_ID],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        if existing.is_none() {
+            let group = PinGroup::default_group();
+            self.upsert_pin_group(&group)?;
+        }
+        Ok(())
+    }
+
+    pub fn blobs_dir(&self) -> &Path {
+        &self.blobs_dir
+    }
+
+    /// Atomically writes a blob file (temp -> sync_all -> rename) before returning its filename.
+    fn write_blob_atomic(&self, blob_name: &str, bytes: &[u8]) -> CoreResult<PathBuf> {
+        let final_path = self.blobs_dir.join(blob_name);
+        let temp_name = format!("{blob_name}.tmp.{}", Uuid::new_v4());
+        let temp_path = self.blobs_dir.join(temp_name);
+
+        {
+            let mut file = File::create(&temp_path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+
+        // On Windows `fs::rename` fails if destination exists; remove existing first if updating.
+        if final_path.exists() {
+            let _ = fs::remove_file(&final_path);
+        }
+        fs::rename(&temp_path, &final_path)?;
+        Ok(final_path)
+    }
+
+    /// Persists an `ImageDocument`: writes PNG blob atomically first, then commits SQLite metadata.
+    pub fn save_document(&self, doc: &ImageDocument) -> CoreResult<()> {
+        let blob_name = format!("{}.png", doc.id);
+        let blob_path = self.blobs_dir.join(&blob_name);
+        if !blob_path.exists() {
+            let png = doc.source.to_png_bytes().map_err(CoreError::Image)?;
+            self.write_blob_atomic(&blob_name, &png)?;
+        }
+
+        let annotations_json = serde_json::to_string(doc.annotations.objects())
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        self.conn
+            .execute(
+                r#"
+                INSERT INTO documents (
+                    id, blob_name, width, height,
+                    logical_x, logical_y, logical_w, logical_h,
+                    scale_factor, revision, annotations_json, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                ON CONFLICT(id) DO UPDATE SET
+                    revision = excluded.revision,
+                    annotations_json = excluded.annotations_json
+                "#,
+                params![
+                    doc.id,
+                    blob_name,
+                    doc.source.width as i64,
+                    doc.source.height as i64,
+                    doc.logical_bounds.x,
+                    doc.logical_bounds.y,
+                    doc.logical_bounds.width,
+                    doc.logical_bounds.height,
+                    doc.scale_factor,
+                    doc.revision() as i64,
+                    annotations_json,
+                    doc.created_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_document(&self, doc_id: &str) -> CoreResult<ImageDocument> {
+        let row = self
+            .conn
+            .query_row(
+                r#"
+                SELECT blob_name, logical_x, logical_y, logical_w, logical_h,
+                       scale_factor, revision, annotations_json, created_at
+                FROM documents WHERE id = ?1
+                "#,
+                params![doc_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, f64>(1)?,
+                        r.get::<_, f64>(2)?,
+                        r.get::<_, f64>(3)?,
+                        r.get::<_, f64>(4)?,
+                        r.get::<_, f64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+            .ok_or_else(|| CoreError::DocumentNotFound(doc_id.to_string()))?;
+
+        let (blob_name, lx, ly, lw, lh, scale_factor, revision, ann_json, created_str) = row;
+        let bytes = fs::read(self.blobs_dir.join(blob_name))?;
+        let source = RgbaImage::from_png_bytes(&bytes).map_err(CoreError::Image)?;
+        let annotations: Vec<AnnotationObject> =
+            serde_json::from_str(&ann_json).map_err(|e| CoreError::Storage(e.to_string()))?;
+        let created_at = DateTime::parse_from_rfc3339(&created_str)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+
+        Ok(ImageDocument::with_id(
+            doc_id.to_string(),
+            source,
+            LogicalRect::new(lx, ly, lw, lh),
+            scale_factor,
+            annotations,
+            revision.max(1) as u64,
+            created_at,
+        ))
+    }
+
+    pub fn upsert_pin_group(&self, group: &PinGroup) -> CoreResult<()> {
+        self.conn
+            .execute(
+                r#"
+                INSERT INTO pin_groups (id, name, hidden, created_at)
+                VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    hidden = excluded.hidden
+                "#,
+                params![
+                    group.id,
+                    group.name,
+                    if group.hidden { 1i64 } else { 0i64 },
+                    group.created_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_pin_groups(&self) -> CoreResult<Vec<PinGroup>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, hidden, created_at FROM pin_groups ORDER BY created_at ASC")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let rows = stmt
+            .query_map([], |r| {
+                let created_str: String = r.get(3)?;
+                let created_at = DateTime::parse_from_rfc3339(&created_str)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                Ok(PinGroup {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    hidden: r.get::<_, i64>(2)? != 0,
+                    created_at,
+                })
+            })
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| CoreError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_pin(&self, pin: &PinItem) -> CoreResult<()> {
+        let content_json =
+            serde_json::to_string(&pin.content).map_err(|e| CoreError::Storage(e.to_string()))?;
+        let closed_str = pin.closed_at.map(|dt| dt.to_rfc3339());
+
+        self.conn
+            .execute(
+                r#"
+                INSERT INTO pins (
+                    id, group_id, content_json, document_id,
+                    x, y, base_width, base_height, zoom, opacity,
+                    click_through, hidden, closed_at, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                ON CONFLICT(id) DO UPDATE SET
+                    group_id = excluded.group_id,
+                    content_json = excluded.content_json,
+                    x = excluded.x,
+                    y = excluded.y,
+                    base_width = excluded.base_width,
+                    base_height = excluded.base_height,
+                    zoom = excluded.zoom,
+                    opacity = excluded.opacity,
+                    click_through = excluded.click_through,
+                    hidden = excluded.hidden,
+                    closed_at = excluded.closed_at,
+                    updated_at = excluded.updated_at
+                "#,
+                params![
+                    pin.id,
+                    pin.group_id,
+                    content_json,
+                    pin.document_id(),
+                    pin.x,
+                    pin.y,
+                    pin.base_width,
+                    pin.base_height,
+                    pin.zoom,
+                    pin.opacity,
+                    if pin.click_through { 1i64 } else { 0i64 },
+                    if pin.hidden { 1i64 } else { 0i64 },
+                    closed_str,
+                    pin.created_at.to_rfc3339(),
+                    pin.updated_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_pin(&self, pin_id: &str) -> CoreResult<PinItem> {
+        self.conn
+            .query_row(
+                r#"
+                SELECT id, group_id, content_json, x, y, base_width, base_height,
+                       zoom, opacity, click_through, hidden, closed_at, created_at, updated_at
+                FROM pins WHERE id = ?1
+                "#,
+                params![pin_id],
+                Self::map_pin_row,
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+            .ok_or_else(|| CoreError::PinNotFound(pin_id.to_string()))
+    }
+
+    pub fn list_pins(&self, include_closed: bool) -> CoreResult<Vec<PinItem>> {
+        let sql = if include_closed {
+            r#"
+            SELECT id, group_id, content_json, x, y, base_width, base_height,
+                   zoom, opacity, click_through, hidden, closed_at, created_at, updated_at
+            FROM pins ORDER BY updated_at DESC
+            "#
+        } else {
+            r#"
+            SELECT id, group_id, content_json, x, y, base_width, base_height,
+                   zoom, opacity, click_through, hidden, closed_at, created_at, updated_at
+            FROM pins WHERE closed_at IS NULL ORDER BY created_at ASC
+            "#
+        };
+        let mut stmt = self
+            .conn
+            .prepare(sql)
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], Self::map_pin_row)
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut pins = Vec::new();
+        for row in rows {
+            pins.push(row.map_err(|e| CoreError::Storage(e.to_string()))?);
+        }
+        Ok(pins)
+    }
+
+    /// Restores the most recently closed pin inside `group_id` (PixPin recovery semantics).
+    pub fn restore_last_closed_pin(&self, group_id: &str) -> CoreResult<PinItem> {
+        let mut pin = self
+            .conn
+            .query_row(
+                r#"
+                SELECT id, group_id, content_json, x, y, base_width, base_height,
+                       zoom, opacity, click_through, hidden, closed_at, created_at, updated_at
+                FROM pins
+                WHERE group_id = ?1 AND closed_at IS NOT NULL
+                ORDER BY closed_at DESC
+                LIMIT 1
+                "#,
+                params![group_id],
+                Self::map_pin_row,
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+            .ok_or_else(|| CoreError::NoClosedPin(group_id.to_string()))?;
+
+        pin.closed_at = None;
+        pin.hidden = false;
+        pin.updated_at = Utc::now();
+        self.upsert_pin(&pin)?;
+        Ok(pin)
+    }
+
+    pub fn delete_pin(&self, pin_id: &str) -> CoreResult<()> {
+        self.conn
+            .execute("DELETE FROM pins WHERE id = ?1", params![pin_id])
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    fn map_pin_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PinItem> {
+        let content_json: String = r.get(2)?;
+        let content: PinContent = serde_json::from_str(&content_json).unwrap_or(PinContent::Text {
+            text: String::new(),
+            font_size: 14.0,
+        });
+        let closed_str: Option<String> = r.get(11)?;
+        let closed_at = closed_str.and_then(|s| {
+            DateTime::parse_from_rfc3339(&s)
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc))
+        });
+        let created_str: String = r.get(12)?;
+        let updated_str: String = r.get(13)?;
+        let created_at = DateTime::parse_from_rfc3339(&created_str)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        let updated_at = DateTime::parse_from_rfc3339(&updated_str)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+
+        Ok(PinItem {
+            id: r.get(0)?,
+            group_id: r.get(1)?,
+            content,
+            x: r.get(3)?,
+            y: r.get(4)?,
+            base_width: r.get(5)?,
+            base_height: r.get(6)?,
+            zoom: r.get(7)?,
+            opacity: r.get(8)?,
+            click_through: r.get::<_, i64>(9)? != 0,
+            hidden: r.get::<_, i64>(10)? != 0,
+            closed_at,
+            created_at,
+            updated_at,
+        })
+    }
+
+    pub fn add_history_entry(&self, entry: &HistoryEntry) -> CoreResult<()> {
+        self.conn
+            .execute(
+                r#"
+                INSERT INTO history_entries (id, document_id, width, height, scale_factor, action, created_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "#,
+                params![
+                    entry.id,
+                    entry.document_id,
+                    entry.width as i64,
+                    entry.height as i64,
+                    entry.scale_factor,
+                    entry.action,
+                    entry.created_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_history(&self, limit: usize) -> CoreResult<Vec<HistoryEntry>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                r#"
+                SELECT id, document_id, width, height, scale_factor, action, created_at
+                FROM history_entries
+                ORDER BY created_at DESC
+                LIMIT ?1
+                "#,
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                let created_str: String = r.get(6)?;
+                let created_at = DateTime::parse_from_rfc3339(&created_str)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                Ok(HistoryEntry {
+                    id: r.get(0)?,
+                    document_id: r.get(1)?,
+                    width: r.get::<_, i64>(2)? as u32,
+                    height: r.get::<_, i64>(3)? as u32,
+                    scale_factor: r.get(4)?,
+                    action: r.get(5)?,
+                    created_at,
+                })
+            })
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| CoreError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_history_entry(&self, entry_id: &str) -> CoreResult<()> {
+        self.conn
+            .execute(
+                "DELETE FROM history_entries WHERE id = ?1",
+                params![entry_id],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn add_region_history(&self, entry: &RegionHistoryEntry) -> CoreResult<()> {
+        self.conn
+            .execute(
+                r#"
+                INSERT INTO region_history (id, x, y, width, height, label, created_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "#,
+                params![
+                    entry.id,
+                    entry.bounds.x,
+                    entry.bounds.y,
+                    entry.bounds.width,
+                    entry.bounds.height,
+                    entry.label,
+                    entry.created_at.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_region_history(&self, limit: usize) -> CoreResult<Vec<RegionHistoryEntry>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                r#"
+                SELECT id, x, y, width, height, label, created_at
+                FROM region_history
+                ORDER BY created_at DESC
+                LIMIT ?1
+                "#,
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                let created_str: String = r.get(6)?;
+                let created_at = DateTime::parse_from_rfc3339(&created_str)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                Ok(RegionHistoryEntry {
+                    id: r.get(0)?,
+                    bounds: LogicalRect::new(r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?),
+                    label: r.get(5)?,
+                    created_at,
+                })
+            })
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| CoreError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn clear_region_history(&self) -> CoreResult<()> {
+        self.conn
+            .execute("DELETE FROM region_history", [])
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_settings(&self) -> CoreResult<AppSettings> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'app_settings'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        match json {
+            Some(raw) => Ok(serde_json::from_str(&raw).unwrap_or_default()),
+            None => Ok(AppSettings::default()),
+        }
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> CoreResult<()> {
+        let raw = serde_json::to_string(settings).map_err(|e| CoreError::Storage(e.to_string()))?;
+        self.conn
+            .execute(
+                r#"
+                INSERT INTO settings (key, value_json)
+                VALUES ('app_settings', ?1)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+                "#,
+                params![raw],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Removes unreferenced document rows and orphan/temp blob files on startup.
+    pub fn gc_orphan_blobs(&self) -> CoreResult<usize> {
+        // Delete document rows not referenced by any pin or history entry
+        self.conn
+            .execute(
+                r#"
+                DELETE FROM documents
+                WHERE id NOT IN (
+                    SELECT document_id FROM pins WHERE document_id IS NOT NULL
+                    UNION
+                    SELECT document_id FROM history_entries
+                )
+                "#,
+                [],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let mut stmt = self
+            .conn
+            .prepare("SELECT blob_name FROM documents")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let referenced: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        let mut removed = 0usize;
+        if let Ok(entries) = fs::read_dir(&self.blobs_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !referenced.contains(name) && fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_data_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pxpaste_test_{prefix}_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn document_pin_group_recovery_and_orphan_gc() {
+        let dir = temp_data_dir("storage");
+        let storage = Storage::open(&dir).unwrap();
+
+        let img = RgbaImage::new_filled(16, 12, [40, 120, 220, 255]);
+        let doc = ImageDocument::new(img, LogicalRect::new(0.0, 0.0, 16.0, 12.0), 1.0, vec![]);
+        storage.save_document(&doc).unwrap();
+
+        let mut pin = PinItem::new_image(
+            DEFAULT_GROUP_ID,
+            doc.id.clone(),
+            16,
+            12,
+            1.0,
+            100.0,
+            120.0,
+            0.9,
+        );
+        storage.upsert_pin(&pin).unwrap();
+
+        // Close pin, then restore last closed pin in default group
+        pin.closed_at = Some(Utc::now());
+        storage.upsert_pin(&pin).unwrap();
+        assert_eq!(storage.list_pins(false).unwrap().len(), 0);
+
+        let restored = storage.restore_last_closed_pin(DEFAULT_GROUP_ID).unwrap();
+        assert_eq!(restored.id, pin.id);
+        assert!(restored.is_open());
+
+        // Create an orphan blob and verify GC removes it while keeping referenced doc blob
+        let orphan_path = storage.blobs_dir().join("orphan.png.tmp.123");
+        fs::write(&orphan_path, b"stale").unwrap();
+        let removed = storage.gc_orphan_blobs().unwrap();
+        assert_eq!(removed, 1);
+        assert!(!orphan_path.exists());
+
+        let reloaded = storage.load_document(&doc.id).unwrap();
+        assert_eq!(reloaded.source.width, 16);
+        assert_eq!(reloaded.source.height, 12);
+
+        // Verify separate region history persistence
+        storage
+            .add_region_history(&RegionHistoryEntry {
+                id: "reg-1".into(),
+                bounds: LogicalRect::new(10.0, 20.0, 300.0, 200.0),
+                label: "300x200".into(),
+                created_at: Utc::now(),
+            })
+            .unwrap();
+        let regions = storage.list_region_history(10).unwrap();
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].bounds.width, 300.0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

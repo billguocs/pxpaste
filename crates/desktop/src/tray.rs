@@ -1,0 +1,197 @@
+use std::sync::OnceLock;
+
+use iced::futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use parking_lot::Mutex;
+use pxpaste_core::settings::normalize_language;
+use tracing::warn;
+use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeSignal {
+    TrayCapture,
+    TrayCaptureAndCopy,
+    TrayPinClipboard,
+    TrayRestoreLastClosed,
+    TrayToggleGroupPins,
+    TrayToggleDock,
+    TrayToggleLanguage,
+    TrayOpenDashboard,
+    TrayQuit,
+    HotkeyPressed(u32),
+}
+
+struct SignalBus {
+    tx: UnboundedSender<NativeSignal>,
+    rx: Mutex<Option<UnboundedReceiver<NativeSignal>>>,
+}
+
+static SIGNAL_BUS: OnceLock<SignalBus> = OnceLock::new();
+
+fn bus() -> &'static SignalBus {
+    SIGNAL_BUS.get_or_init(|| {
+        let (tx, rx) = mpsc::unbounded();
+        SignalBus {
+            tx,
+            rx: Mutex::new(Some(rx)),
+        }
+    })
+}
+
+pub fn take_signal_receiver() -> Option<UnboundedReceiver<NativeSignal>> {
+    bus().rx.lock().take()
+}
+
+pub fn emit_signal(signal: NativeSignal) {
+    let _ = bus().tx.unbounded_send(signal);
+}
+
+const ID_CAPTURE: &str = "tray_capture";
+const ID_CAPTURE_COPY: &str = "tray_capture_copy";
+const ID_PIN_CLIP: &str = "tray_pin_clipboard";
+const ID_RESTORE_PIN: &str = "tray_restore_pin";
+const ID_TOGGLE_PINS: &str = "tray_toggle_pins";
+const ID_TOGGLE_DOCK: &str = "tray_toggle_dock";
+const ID_TOGGLE_LANG: &str = "tray_toggle_lang";
+const ID_OPEN_DASHBOARD: &str = "tray_open_dashboard";
+const ID_QUIT: &str = "tray_quit";
+
+struct TrayText {
+    capture: &'static str,
+    capture_copy: &'static str,
+    pin_clip: &'static str,
+    restore_pin: &'static str,
+    toggle_pins: &'static str,
+    toggle_dock: &'static str,
+    switch_lang: &'static str,
+    open_main: &'static str,
+    quit: &'static str,
+    tooltip: &'static str,
+}
+
+fn tray_text(lang: &str) -> TrayText {
+    if normalize_language(lang) == "en-US" {
+        TrayText {
+            capture: "Capture Region",
+            capture_copy: "Capture && Copy",
+            pin_clip: "Pin from Clipboard",
+            restore_pin: "Restore Last Closed Pin",
+            toggle_pins: "Show / Hide Group Pins",
+            toggle_dock: "Show / Hide Floating Dock",
+            switch_lang: "Language: 简体中文",
+            open_main: "Open PxPaste",
+            quit: "Quit PxPaste",
+            tooltip: "PxPaste — Screenshot, OCR & Pin",
+        }
+    } else {
+        TrayText {
+            capture: "区域截图",
+            capture_copy: "截图并复制",
+            pin_clip: "剪贴板贴图",
+            restore_pin: "恢复上次关闭的贴图",
+            toggle_pins: "显示 / 隐藏分组贴图",
+            toggle_dock: "显示 / 隐藏悬浮工具栏",
+            switch_lang: "切换语言: English",
+            open_main: "打开主面板",
+            quit: "退出 PxPaste",
+            tooltip: "PxPaste — 截图、OCR 与桌面贴图",
+        }
+    }
+}
+
+fn build_menu(lang: &str) -> Result<Menu, String> {
+    let txt = tray_text(lang);
+    let menu = Menu::new();
+    let capture = MenuItem::with_id(MenuId::new(ID_CAPTURE), txt.capture, true, None);
+    let capture_copy =
+        MenuItem::with_id(MenuId::new(ID_CAPTURE_COPY), txt.capture_copy, true, None);
+    let pin_clip = MenuItem::with_id(MenuId::new(ID_PIN_CLIP), txt.pin_clip, true, None);
+    let restore_pin = MenuItem::with_id(MenuId::new(ID_RESTORE_PIN), txt.restore_pin, true, None);
+    let toggle_pins = MenuItem::with_id(MenuId::new(ID_TOGGLE_PINS), txt.toggle_pins, true, None);
+    let toggle_dock = MenuItem::with_id(MenuId::new(ID_TOGGLE_DOCK), txt.toggle_dock, true, None);
+    let sep1 = PredefinedMenuItem::separator();
+    let toggle_lang = MenuItem::with_id(MenuId::new(ID_TOGGLE_LANG), txt.switch_lang, true, None);
+    let open_main = MenuItem::with_id(MenuId::new(ID_OPEN_DASHBOARD), txt.open_main, true, None);
+    let sep2 = PredefinedMenuItem::separator();
+    let quit = MenuItem::with_id(MenuId::new(ID_QUIT), txt.quit, true, None);
+
+    menu.append_items(&[
+        &capture,
+        &capture_copy,
+        &pin_clip,
+        &restore_pin,
+        &toggle_pins,
+        &toggle_dock,
+        &sep1,
+        &toggle_lang,
+        &open_main,
+        &sep2,
+        &quit,
+    ])
+    .map_err(|e| format!("failed to populate tray menu: {e}"))?;
+    Ok(menu)
+}
+
+fn load_tray_icon() -> Result<Icon, String> {
+    const ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/32x32.png");
+    let decoded = image::load_from_memory_with_format(ICON_PNG, image::ImageFormat::Png)
+        .map_err(|e| format!("decode tray icon png: {e}"))?
+        .to_rgba8();
+    let (w, h) = decoded.dimensions();
+    Icon::from_rgba(decoded.into_raw(), w, h).map_err(|e| format!("Icon::from_rgba: {e}"))
+}
+
+pub struct NativeTray {
+    tray: TrayIcon,
+}
+
+impl NativeTray {
+    /// Initializes the OS system tray icon on the main UI thread.
+    pub fn new(lang: &str) -> Result<Self, String> {
+        let menu = build_menu(lang)?;
+        let icon = load_tray_icon()?;
+        let txt = tray_text(lang);
+
+        MenuEvent::set_event_handler(Some(|ev: MenuEvent| match ev.id.0.as_str() {
+            ID_CAPTURE => emit_signal(NativeSignal::TrayCapture),
+            ID_CAPTURE_COPY => emit_signal(NativeSignal::TrayCaptureAndCopy),
+            ID_PIN_CLIP => emit_signal(NativeSignal::TrayPinClipboard),
+            ID_RESTORE_PIN => emit_signal(NativeSignal::TrayRestoreLastClosed),
+            ID_TOGGLE_PINS => emit_signal(NativeSignal::TrayToggleGroupPins),
+            ID_TOGGLE_DOCK => emit_signal(NativeSignal::TrayToggleDock),
+            ID_TOGGLE_LANG => emit_signal(NativeSignal::TrayToggleLanguage),
+            ID_OPEN_DASHBOARD => emit_signal(NativeSignal::TrayOpenDashboard),
+            ID_QUIT => emit_signal(NativeSignal::TrayQuit),
+            _ => {}
+        }));
+
+        TrayIconEvent::set_event_handler(Some(|ev: TrayIconEvent| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = ev
+            {
+                emit_signal(NativeSignal::TrayOpenDashboard);
+            }
+        }));
+
+        let tray = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_tooltip(txt.tooltip)
+            .with_icon(icon)
+            .build()
+            .map_err(|e| format!("TrayIconBuilder::build failed: {e}"))?;
+
+        Ok(Self { tray })
+    }
+
+    pub fn refresh_language(&self, lang: &str) {
+        let txt = tray_text(lang);
+        match build_menu(lang) {
+            Ok(menu) => self.tray.set_menu(Some(Box::new(menu))),
+            Err(err) => warn!(error = %err, "failed to rebuild tray menu"),
+        }
+        let _ = self.tray.set_tooltip(Some(txt.tooltip));
+    }
+}

@@ -1,0 +1,27 @@
+# Rust / Cargo
+/target
+**/target
+**/*.rs.bk
+
+# Local runtime & OS artifacts
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+.env
+.env.local
+
+# IDE
+.vscode/
+.idea/
+
+# Signing keys / local overrides
+/.local/
+*.p12
+*.pfx
+*.key
+*.pem
+*.keystore
+
+# local docs
+docs
