@@ -36,12 +36,14 @@ try {
 
     Write-Host '[2/3] Locating NSIS makensis.exe...'
     $makensis = (Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-    if (-not $makensis) {
-        $makensis = Get-ChildItem "$env:LOCALAPPDATA\tauri" -Recurse -Filter 'makensis.exe' -ErrorAction SilentlyContinue |
-            Select-Object -First 1 -ExpandProperty FullName
+    if (-not $makensis -and (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
+        $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+    }
+    if (-not $makensis -and (Test-Path "$env:ProgramFiles\NSIS\makensis.exe")) {
+        $makensis = "$env:ProgramFiles\NSIS\makensis.exe"
     }
     if (-not $makensis) {
-        $makensis = Get-ChildItem "${env:ProgramFiles(x86)}\NSIS" -Filter 'makensis.exe' -ErrorAction SilentlyContinue |
+        $makensis = Get-ChildItem "$env:LOCALAPPDATA\tauri\NSIS*\makensis.exe" -ErrorAction SilentlyContinue |
             Select-Object -First 1 -ExpandProperty FullName
     }
     if (-not $makensis) {

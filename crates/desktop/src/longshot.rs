@@ -2,6 +2,7 @@ use iced::widget::{
     button, checkbox, column, container, image as iced_image, row, scrollable, text, Space,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
+use pxpaste_app::state::downscale_rgba_fit;
 use pxpaste_core::document::RgbaImage;
 use pxpaste_media::stitch::StitchUpdate;
 
@@ -21,8 +22,11 @@ pub enum LongshotMessage {
 
 pub struct LongshotViewState {
     pub language: String,
+    pub target_hwnd: Option<u64>,
     pub rollback_enabled: bool,
     pub auto_scrolling: bool,
+    pub step_in_flight: bool,
+    pub consecutive_duplicates: u8,
     pub status_text: String,
     pub preview_handle: Option<iced_image::Handle>,
     pub total_width: u32,
@@ -32,14 +36,18 @@ pub struct LongshotViewState {
 impl LongshotViewState {
     pub fn new(
         language: String,
+        target_hwnd: Option<u64>,
         rollback_enabled: bool,
         initial: RgbaImage,
         upd: &StitchUpdate,
     ) -> Self {
         let mut s = Self {
             language,
+            target_hwnd,
             rollback_enabled,
             auto_scrolling: false,
+            step_in_flight: false,
+            consecutive_duplicates: 0,
             status_text: String::new(),
             preview_handle: None,
             total_width: initial.width,
@@ -52,10 +60,12 @@ impl LongshotViewState {
     pub fn apply_update(&mut self, upd: &StitchUpdate, preview: RgbaImage, end_reached: bool) {
         self.total_width = preview.width;
         self.total_height = preview.height;
+        // Downscale display preview to keep UI RAM & GPU texture size tiny even for 20,000px-tall captures.
+        let disp = downscale_rgba_fit(&preview, 640, 2400);
         self.preview_handle = Some(iced_image::Handle::from_rgba(
-            preview.width,
-            preview.height,
-            preview.pixels,
+            disp.width,
+            disp.height,
+            disp.pixels,
         ));
         let suffix = if end_reached {
             tr(&self.language, "（已到达底部）", " (end reached)")

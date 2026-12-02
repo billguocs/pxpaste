@@ -118,6 +118,7 @@ pub enum DashboardMessage {
     AiModelChanged(String),
     AiKeyChanged(String),
     SaveSettings,
+    QuitApp,
 }
 
 pub struct DashboardState {
@@ -299,20 +300,29 @@ pub fn view_dashboard(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 DashboardMessage::SelectTab(DashboardTab::Settings),
             ),
             Space::new().height(Length::Fill),
-            dash_btn(
-                if is_en(lang) {
-                    "🌐 简体中文"
-                } else {
-                    "🌐 English"
-                },
-                false,
-                false,
-                DashboardMessage::QuickToggleLanguage,
-            ),
+            row![
+                dash_btn(
+                    if is_en(lang) {
+                        "🌐 中文"
+                    } else {
+                        "🌐 EN"
+                    },
+                    false,
+                    false,
+                    DashboardMessage::QuickToggleLanguage,
+                ),
+                dash_btn(
+                    tr(lang, "退出应用", "Quit App"),
+                    false,
+                    true,
+                    DashboardMessage::QuitApp,
+                ),
+            ]
+            .spacing(6),
             text(tr(
                 lang,
-                "关闭此窗口后 PxPaste 将继续在托盘常驻。",
-                "Closing this window keeps PxPaste running in the tray.",
+                "点右上角关闭将退回托盘常驻。",
+                "Closing this window minimizes to tray.",
             ))
             .size(11)
             .color(Color::from_rgb8(148, 163, 184)),

@@ -13,7 +13,7 @@ use iced::{
 use pxpaste_app::capture::record_capture_first_frame;
 use pxpaste_app::state::AppState;
 use pxpaste_core::annotation::{AnnotationHistory, AnnotationKind, AnnotationObject, RgbaColor};
-use pxpaste_core::document::{CaptureSession, MonitorSnapshot, WindowCandidate};
+use pxpaste_core::document::{CaptureSession, WindowCandidate};
 use pxpaste_core::geometry::{
     sample_pixel_at_logical_point, LogicalRect, MonitorInfo, PhysicalRect, PointF64, SelectionShape,
 };
@@ -103,8 +103,7 @@ pub struct OverlayViewState {
     pub capture_and_copy: bool,
     pub language: String,
     pub monitors: Vec<FrozenMonitorLayer>,
-    pub snapshots: Vec<MonitorSnapshot>,
-    pub windows: Vec<WindowCandidate>,
+    pub session: Arc<CaptureSession>,
     pub bg_cache: canvas::Cache,
 
     // Selection & snapping state
@@ -143,7 +142,7 @@ pub struct OverlayViewState {
 impl OverlayViewState {
     pub fn from_session(
         app_state: Arc<AppState>,
-        session: &CaptureSession,
+        session: Arc<CaptureSession>,
         generation: u64,
         physical_bounds: PhysicalRect,
         capture_and_copy: bool,
@@ -175,15 +174,14 @@ impl OverlayViewState {
             capture_and_copy,
             language,
             monitors,
-            snapshots: session.snapshots.clone(),
-            windows: session.windows.clone(),
+            start_point: PointF64::new(session.virtual_bounds.x, session.virtual_bounds.y),
+            session,
             bg_cache: canvas::Cache::new(),
             selection: None,
             extra_rects: Vec::new(),
             draft_extra_rect: None,
             polygon_points: Vec::new(),
             polygon_closed: false,
-            start_point: PointF64::new(session.virtual_bounds.x, session.virtual_bounds.y),
             drag_mode: DragMode::None,
             drag_anchor: None,
             drag_initial_selection: None,
@@ -248,7 +246,8 @@ impl OverlayViewState {
     }
 
     pub fn hit_test_window(&self, pt: PointF64) -> Option<WindowCandidate> {
-        self.windows
+        self.session
+            .windows
             .iter()
             .filter(|w| w.logical_bounds.contains_point(pt))
             .min_by_key(|w| w.z_order)
@@ -266,7 +265,7 @@ impl OverlayViewState {
 
     pub fn sampled_color_string(&self) -> Option<String> {
         let pt = self.cursor_logical?;
-        let sampled = sample_pixel_at_logical_point(&self.snapshots, pt)?;
+        let sampled = sample_pixel_at_logical_point(&self.session.snapshots, pt)?;
         if self.color_as_rgb {
             Some(sampled.to_rgb_string())
         } else {
@@ -343,6 +342,37 @@ impl OverlayViewState {
 pub struct OverlayCanvasState {
     last_click_at: Option<Instant>,
     last_click_pos: Option<Point>,
+}
+
+/// Layer 0 (cached): Frozen desktop monitor snapshots rendered in a dedicated Iced layer
+/// underneath `OverlayCanvas` so `iced_wgpu`'s per-layer `images` pass never occludes
+/// selection rectangles, dim masks, handles, annotations, or the pixel magnifier.
+pub struct OverlayBackgroundCanvas<'a> {
+    pub state: &'a OverlayViewState,
+}
+
+impl canvas::Program<OverlayMessage> for OverlayBackgroundCanvas<'_> {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let bg_geo = self.state.bg_cache.draw(renderer, bounds.size(), |frame| {
+            frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::BLACK);
+            for layer in &self.state.monitors {
+                let dst = self
+                    .state
+                    .logical_rect_to_local(layer.monitor.logical_bounds, bounds);
+                frame.draw_image(dst, canvas::Image::new(&layer.handle));
+            }
+        });
+        vec![bg_geo]
+    }
 }
 
 pub struct OverlayCanvas<'a> {
@@ -434,20 +464,10 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        // Layer 0 (cached): Frozen desktop snapshots positioned in unified virtual coordinates.
-        let bg_geo = self.state.bg_cache.draw(renderer, bounds.size(), |frame| {
-            frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::BLACK);
-            for layer in &self.state.monitors {
-                let dst = self
-                    .state
-                    .logical_rect_to_local(layer.monitor.logical_bounds, bounds);
-                frame.draw_image(dst, canvas::Image::new(&layer.handle));
-            }
-        });
-
         // Layer 1 (interactive): Dimmed mask + selection/polygon/multi-rect + annotations + HUD + magnifier.
+        // Rendered in its own stack layer ABOVE `OverlayBackgroundCanvas` so triangles always appear over images.
         let mut ui = canvas::Frame::new(renderer, bounds.size());
-        let dim = Color::from_rgba(0.0, 0.0, 0.0, 0.46);
+        let dim = Color::from_rgba(0.0, 0.0, 0.0, 0.44);
         let active_rect = self
             .state
             .effective_selection_bounds()
@@ -500,7 +520,7 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
                 let sel_local = self.state.logical_rect_to_local(sel, bounds);
                 draw_annotations_preview(
                     &mut ui,
-                    &self.state.snapshots,
+                    &self.state.session.snapshots,
                     sel,
                     self.state.anchor_scale(),
                     sel_local,
@@ -525,7 +545,7 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
                 );
             }
 
-            // Selection / snap border
+            // Selection / snap border (dual-contrast so it stands out on both light and dark screens)
             let border_color = if self.state.selection.is_some() {
                 Color::from_rgb8(56, 189, 248)
             } else if self.state.control_snap_enabled && self.state.snapped_control_rect.is_some() {
@@ -533,13 +553,24 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
             } else {
                 Color::from_rgb8(96, 165, 250)
             };
+            let sw = clamped_local.width.max(1.0);
+            let sh = clamped_local.height.max(1.0);
             ui.stroke_rectangle(
                 clamped_local.position(),
-                Size::new(clamped_local.width.max(1.0), clamped_local.height.max(1.0)),
+                Size::new(sw, sh),
                 canvas::Stroke::default()
                     .with_color(border_color)
-                    .with_width(2.0),
+                    .with_width(2.5),
             );
+            if sw > 6.0 && sh > 6.0 {
+                ui.stroke_rectangle(
+                    Point::new(clamped_local.x + 1.5, clamped_local.y + 1.5),
+                    Size::new(sw - 3.0, sh - 3.0),
+                    canvas::Stroke::default()
+                        .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.55))
+                        .with_width(1.0),
+                );
+            }
 
             // 8 resize handles when selection is locked
             if self.state.selection.is_some()
@@ -592,6 +623,25 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
             });
         } else {
             ui.fill_rectangle(Point::ORIGIN, bounds.size(), dim);
+            let hint = if self.state.is_en() {
+                "Drag to select · Click to capture window · C copy color · Esc/Right-click cancel"
+            } else {
+                "拖动框选区域 · 单击捕获窗口 · C 取色 · 右键或 Esc 取消"
+            };
+            let hint_w = (hint.chars().count() as f32 * 9.5 + 28.0).min(bounds.width - 24.0);
+            let hint_x = ((bounds.width - hint_w) * 0.5).max(12.0);
+            ui.fill_rectangle(
+                Point::new(hint_x, 18.0),
+                Size::new(hint_w, 28.0),
+                Color::from_rgba8(15, 23, 42, 0.9),
+            );
+            ui.fill_text(canvas::Text {
+                content: hint.to_string(),
+                position: Point::new(hint_x + 14.0, 24.0),
+                color: Color::from_rgb8(241, 245, 249),
+                size: iced::Pixels(13.0),
+                ..canvas::Text::default()
+            });
         }
 
         // Polygon selection vertices & outline
@@ -643,7 +693,7 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
                     .map(|(s, _)| s.as_str());
                 draw_magnifier_hud(
                     &mut ui,
-                    &self.state.snapshots,
+                    &self.state.session.snapshots,
                     cloc,
                     clog,
                     bounds,
@@ -659,7 +709,7 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
             let _ = record_capture_first_frame(&self.state.app_state, &self.state.session_id);
         }
 
-        vec![bg_geo, ui.into_geometry()]
+        vec![ui.into_geometry()]
     }
 
     fn mouse_interaction(
@@ -688,14 +738,23 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
     }
 }
 
-/// Builds the full layered overlay widget tree: Canvas + Floating Toolbar + Inline IME Text Input.
+/// Builds the full layered overlay widget tree:
+/// Layer 0: Frozen desktop monitor images (`OverlayBackgroundCanvas`)
+/// Layer 1: Dim mask, selection box, handles, annotations, magnifier (`OverlayCanvas`)
+/// Layer 2: Floating Toolbar
+/// Layer 3: Inline IME Text Input
 pub fn view_overlay(state: &OverlayViewState) -> Element<'_, OverlayMessage> {
-    let base_canvas: Element<'_, OverlayMessage> = canvas(OverlayCanvas { state })
+    let bg_canvas: Element<'_, OverlayMessage> = canvas(OverlayBackgroundCanvas { state })
         .width(Length::Fill)
         .height(Length::Fill)
         .into();
 
-    let mut layers: Vec<Element<'_, OverlayMessage>> = vec![base_canvas];
+    let interactive_canvas: Element<'_, OverlayMessage> = canvas(OverlayCanvas { state })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into();
+
+    let mut layers: Vec<Element<'_, OverlayMessage>> = vec![bg_canvas, interactive_canvas];
 
     // Layer 1: Floating Toolbar when a selection is locked and not actively dragging initial rect
     if let Some(sel_bounds) = state.effective_selection_bounds() {

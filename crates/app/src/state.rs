@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -71,7 +71,7 @@ pub struct AppState {
     pub platform: Box<dyn PlatformBackend>,
     pub storage: Mutex<Storage>,
     pub documents: RwLock<HashMap<String, ImageDocument>>,
-    pub capture_session: Mutex<Option<CaptureSession>>,
+    pub capture_session: Mutex<Option<Arc<CaptureSession>>>,
     pub capture_and_copy_mode: AtomicBool,
     pub capture_generation: AtomicU64,
     pub capture_started_at: Mutex<Option<Instant>>,
@@ -151,6 +151,25 @@ impl AppState {
         Ok(doc)
     }
 
+    /// Loads a document from in-memory cache if present, or directly from disk without
+    /// retaining it in RAM (prevents unbounded growth when browsing history/thumbnails).
+    pub fn load_document_uncached(&self, doc_id: &str) -> Result<ImageDocument, String> {
+        if let Some(doc) = self.documents.read().get(doc_id) {
+            return Ok(doc.clone());
+        }
+        self.storage
+            .lock()
+            .load_document(doc_id)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Evicts cached documents not in `keep_ids` to reclaim RGBA pixel buffers.
+    pub fn prune_document_cache(&self, keep_ids: &HashSet<String>) {
+        let mut docs = self.documents.write();
+        docs.retain(|id, _| keep_ids.contains(id));
+        docs.shrink_to_fit();
+    }
+
     pub fn put_and_persist_document(&self, doc: ImageDocument) -> Result<(), String> {
         self.storage
             .lock()
@@ -159,4 +178,35 @@ impl AppState {
         self.documents.write().insert(doc.id.clone(), doc);
         Ok(())
     }
+}
+
+/// Downscales an RGBA image using crisp bilinear-free area sampling so UI thumbnails
+/// and long-screenshot previews use minimal RAM and GPU texture memory.
+pub fn downscale_rgba_fit(img: &RgbaImage, max_w: u32, max_h: u32) -> RgbaImage {
+    if img.width == 0 || img.height == 0 || (img.width <= max_w && img.height <= max_h) {
+        return img.clone();
+    }
+    let scale = (max_w as f64 / img.width as f64)
+        .min(max_h as f64 / img.height as f64)
+        .min(1.0);
+    let dst_w = ((img.width as f64 * scale).round() as u32).max(1);
+    let dst_h = ((img.height as f64 * scale).round() as u32).max(1);
+    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let sw = img.width as usize;
+    let sh = img.height as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+
+    for dy in 0..dh {
+        let sy = ((dy as f64 + 0.5) * sh as f64 / dh as f64) as usize;
+        let sy = sy.min(sh - 1);
+        for dx in 0..dw {
+            let sx = ((dx as f64 + 0.5) * sw as f64 / dw as f64) as usize;
+            let sx = sx.min(sw - 1);
+            let si = (sy * sw + sx) * 4;
+            let di = (dy * dw + dx) * 4;
+            out[di..di + 4].copy_from_slice(&img.pixels[si..si + 4]);
+        }
+    }
+    RgbaImage::new(dst_w, dst_h, out)
 }

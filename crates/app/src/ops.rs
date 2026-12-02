@@ -131,15 +131,17 @@ pub fn pin_from_clipboard(state: &AppState) -> Result<PinItem, String> {
         .iter()
         .find(|m| m.is_primary)
         .or_else(|| monitors.first());
-    let (center_x, center_y, scale) = primary
+    let (center_x, center_y, scale, mon_w, mon_h) = primary
         .map(|m| {
             (
                 m.logical_bounds.x + m.logical_bounds.width * 0.5,
                 m.logical_bounds.y + m.logical_bounds.height * 0.5,
                 m.scale_factor,
+                m.logical_bounds.width,
+                m.logical_bounds.height,
             )
         })
-        .unwrap_or((400.0, 300.0, 1.0));
+        .unwrap_or((400.0, 300.0, 1.0, 1280.0, 800.0));
 
     let pin = match payload {
         ClipboardPayload::Image(img) => {
@@ -147,8 +149,14 @@ pub fn pin_from_clipboard(state: &AppState) -> Result<PinItem, String> {
             let h = img.height;
             let logical_w = w as f64 / scale;
             let logical_h = h as f64 / scale;
-            let x = (center_x - logical_w * 0.5).max(0.0);
-            let y = (center_y - logical_h * 0.5).max(0.0);
+            let fit_zoom = ((mon_w * 0.8) / logical_w.max(1.0))
+                .min((mon_h * 0.8) / logical_h.max(1.0))
+                .min(1.0)
+                .clamp(0.2, 1.0);
+            let disp_w = logical_w * fit_zoom;
+            let disp_h = logical_h * fit_zoom;
+            let x = (center_x - disp_w * 0.5).max(20.0);
+            let y = (center_y - disp_h * 0.5).max(20.0);
 
             let doc = ImageDocument::new(
                 img,
@@ -159,7 +167,7 @@ pub fn pin_from_clipboard(state: &AppState) -> Result<PinItem, String> {
             let doc_id = doc.id.clone();
             state.put_and_persist_document(doc)?;
 
-            PinItem::new_image(
+            let mut pin = PinItem::new_image(
                 settings.active_group_id.clone(),
                 doc_id,
                 w,
@@ -168,7 +176,9 @@ pub fn pin_from_clipboard(state: &AppState) -> Result<PinItem, String> {
                 x,
                 y,
                 settings.default_pin_opacity,
-            )
+            );
+            pin.zoom = fit_zoom;
+            pin
         }
         ClipboardPayload::Text(text) => {
             let mut pin = PinItem::new_text(
@@ -963,7 +973,7 @@ pub fn capture_long_screenshot_step(
         let cx = region.x + region.width * 0.5;
         let cy = region.y + region.height * 0.5;
         let _ = state.platform.send_mouse_scroll(cx, cy, delta, horizontal);
-        std::thread::sleep(Duration::from_millis(180));
+        std::thread::sleep(Duration::from_millis(260));
     }
 
     let frame = state

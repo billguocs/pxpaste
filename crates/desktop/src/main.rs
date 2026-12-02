@@ -11,7 +11,7 @@ mod pins;
 mod recorder;
 mod tray;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,7 +29,7 @@ use pxpaste_app::capture::{
     CapturedDesktopBundle, CommitAction, CommitCaptureInput, CommitCaptureOutcome,
 };
 use pxpaste_app::ops::{self, RecordingSummary};
-use pxpaste_app::state::{resolve_data_dir, AppState};
+use pxpaste_app::state::{downscale_rgba_fit, resolve_data_dir, AppState};
 use pxpaste_core::ai_tasks::AiTaskKind;
 use pxpaste_core::annotation::{AnnotationKind, AnnotationObject};
 use pxpaste_core::compositor::composite_document;
@@ -52,7 +52,7 @@ use pxpaste_media::stitch::{StitchDirection, StitchFrameStatus, StitchUpdate};
 use raw_window_handle::RawWindowHandle;
 use tracing::{error, info, warn};
 
-use crate::dashboard::{view_dashboard, DashboardMessage, DashboardState};
+use crate::dashboard::{view_dashboard, DashboardMessage, DashboardState, DashboardTab};
 use crate::dock::{view_dock, DockMessage};
 use crate::hotkeys::{HotkeyAction, NativeHotkeys};
 use crate::i18n::tr;
@@ -137,6 +137,7 @@ enum Message {
     OverlayPositioned(window::Id),
     WindowResized(window::Id, Size),
     WindowMoved(window::Id, Point),
+    WindowCloseRequested(window::Id),
     WindowClosed(window::Id),
     Overlay(window::Id, OverlayMessage),
     UiControlProbeFinished {
@@ -170,6 +171,11 @@ enum Message {
 
     // Longshot
     StartLongshot(LogicalRect),
+    LongshotStarted {
+        region: LogicalRect,
+        target_hwnd: Option<u64>,
+        result: Result<(StitchUpdate, RgbaImage), String>,
+    },
     Longshot(window::Id, LongshotMessage),
     LongshotStepFinished(Result<(StitchUpdate, RgbaImage), String>),
     LongshotAutoTick,
@@ -301,6 +307,7 @@ impl DesktopApp {
     fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
             Subscription::run(native_signal_stream).map(Message::NativeSignal),
+            window::close_requests().map(Message::WindowCloseRequested),
             window::close_events().map(Message::WindowClosed),
             window::events().filter_map(|(id, ev)| match ev {
                 window::Event::Resized(size) => Some(Message::WindowResized(id, size)),
@@ -409,16 +416,32 @@ impl DesktopApp {
         #[cfg(not(target_os = "windows"))]
         let platform_specific = window::settings::PlatformSpecific::default();
 
+        let disp_w = pin.display_width().max(60.0) as f32;
+        let disp_h = pin.display_height().max(40.0) as f32;
+        let (pos_x, pos_y) = {
+            let monitors = self.state.platform.enumerate_monitors().unwrap_or_default();
+            if monitors.is_empty() {
+                (pin.x.max(0.0) as f32, pin.y.max(0.0) as f32)
+            } else {
+                let vb = pxpaste_core::geometry::virtual_desktop_bounds(&monitors);
+                let max_x = (vb.x + vb.width - (disp_w as f64).min(vb.width)).max(vb.x);
+                let max_y = (vb.y + vb.height - (disp_h as f64).min(vb.height)).max(vb.y);
+                (
+                    pin.x.clamp(vb.x, max_x) as f32,
+                    pin.y.clamp(vb.y, max_y) as f32,
+                )
+            }
+        };
+
         let settings = window::Settings {
-            size: Size::new(
-                pin.display_width().max(60.0) as f32,
-                pin.display_height().max(40.0) as f32,
-            ),
-            position: window::Position::Specific(Point::new(pin.x as f32, pin.y as f32)),
+            size: Size::new(disp_w, disp_h),
+            position: window::Position::Specific(Point::new(pos_x, pos_y)),
             visible: !pin.hidden,
             resizable: false,
             decorations: false,
-            transparent: true,
+            // Use opaque swapchain + native OS layered alpha so mixed Dashboard/Overlay/Pin
+            // windows never hit wgpu transparent surface conflicts on Windows GPUs.
+            transparent: false,
             level: window::Level::AlwaysOnTop,
             exit_on_close_request: false,
             platform_specific,
@@ -432,6 +455,27 @@ impl DesktopApp {
             .insert(win_id, WindowKind::Pin(Box::new(view_state)));
 
         open_task.map(move |id| Message::PinWindowOpened(id, pin_id.clone()))
+    }
+
+    fn apply_pin_opacity(&self, win_id: window::Id, opacity: f64) -> Task<Message> {
+        let app_state = Arc::clone(&self.state);
+        window::run(win_id, move |win| {
+            #[cfg(target_os = "windows")]
+            {
+                if let Ok(handle) = win.window_handle() {
+                    if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                        let _ = app_state
+                            .platform
+                            .set_window_opacity(win32.hwnd.get(), opacity);
+                    }
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = (win, app_state, opacity);
+            }
+        })
+        .discard()
     }
 
     fn apply_pin_passthrough(&self, win_id: window::Id, enabled: bool) -> Task<Message> {
@@ -482,7 +526,7 @@ impl DesktopApp {
             visible: true,
             resizable: false,
             decorations: false,
-            transparent: true,
+            transparent: false,
             level: window::Level::AlwaysOnTop,
             exit_on_close_request: false,
             platform_specific,
@@ -494,7 +538,51 @@ impl DesktopApp {
         open_task.discard()
     }
 
-    fn build_dashboard_state(&self) -> DashboardState {
+    fn load_history_thumbs(
+        &self,
+        history: &[pxpaste_core::pin::HistoryEntry],
+    ) -> HashMap<String, iced_image::Handle> {
+        let mut thumbs = HashMap::new();
+        for h in history.iter().take(12) {
+            if let Ok(doc) = self.state.load_document_uncached(&h.document_id) {
+                let comp = composite_document(&doc);
+                let small = downscale_rgba_fit(&comp, 320, 180);
+                thumbs.insert(
+                    h.document_id.clone(),
+                    iced_image::Handle::from_rgba(small.width, small.height, small.pixels),
+                );
+            }
+        }
+        thumbs
+    }
+
+    fn prune_unused_memory(&self) {
+        let mut keep_docs = HashSet::new();
+        for wk in self.windows.values() {
+            match wk {
+                WindowKind::Pin(pv) => {
+                    if let PinContent::Image { document_id, .. } = &pv.pin.content {
+                        keep_docs.insert(document_id.clone());
+                    }
+                }
+                WindowKind::Dashboard(d)
+                    if !d.selected_doc_id.is_empty() && d.active_tab == DashboardTab::Studio =>
+                {
+                    keep_docs.insert(d.selected_doc_id.clone());
+                }
+                _ => {}
+            }
+        }
+        self.state.prune_document_cache(&keep_docs);
+        if self.dashboard_window_id.is_none() {
+            *self.state.encoding_preview.lock() = None;
+        }
+        if self.recorder_window_id.is_none() {
+            *self.state.completed_recording.lock() = None;
+        }
+    }
+
+    fn build_dashboard_state(&self, include_thumbs: bool) -> DashboardState {
         let diag = ops::get_diagnostics(&self.state);
         let settings = self.state.settings.read().clone();
         let storage = self.state.storage.lock();
@@ -504,16 +592,11 @@ impl DesktopApp {
         let reg_hist = storage.list_region_history(20).unwrap_or_default();
         drop(storage);
 
-        let mut thumbs = HashMap::new();
-        for h in history.iter().take(12) {
-            if let Ok(doc) = self.state.get_or_load_document(&h.document_id) {
-                let comp = composite_document(&doc);
-                thumbs.insert(
-                    h.document_id.clone(),
-                    iced_image::Handle::from_rgba(comp.width, comp.height, comp.pixels),
-                );
-            }
-        }
+        let thumbs = if include_thumbs {
+            self.load_history_thumbs(&history)
+        } else {
+            HashMap::new()
+        };
 
         let tts_voices = self.state.platform.list_tts_voices().unwrap_or_default();
         let bc_formats = supported_barcode_formats();
@@ -545,7 +628,11 @@ impl DesktopApp {
         let Some(dash_id) = self.dashboard_window_id else {
             return;
         };
-        let fresh = self.build_dashboard_state();
+        let on_history = matches!(
+            self.windows.get(&dash_id),
+            Some(WindowKind::Dashboard(d)) if d.active_tab == DashboardTab::History
+        );
+        let fresh = self.build_dashboard_state(on_history);
         if let Some(WindowKind::Dashboard(existing)) = self.windows.get_mut(&dash_id) {
             existing.diagnostics = fresh.diagnostics;
             existing.settings = fresh.settings;
@@ -1150,10 +1237,12 @@ impl DesktopApp {
                         None,
                         Some(next_op),
                     ) {
+                        let applied = updated.opacity;
                         pv.pin = updated;
-                        let pct = (pv.pin.opacity * 100.0).round() as i32;
+                        let pct = (applied * 100.0).round() as i32;
                         let lbl = tr(&pv.language, "透明度", "Opacity").to_string();
                         pv.show_hud(format!("{lbl} {pct}%"));
+                        return self.apply_pin_opacity(win_id, applied);
                     }
                     Task::none()
                 } else {
@@ -1588,10 +1677,32 @@ impl DesktopApp {
 
         match msg {
             DashboardMessage::SelectTab(tab) => {
+                let hist_for_thumbs = if tab == DashboardTab::History {
+                    self.windows.get(&win_id).and_then(|wk| match wk {
+                        WindowKind::Dashboard(d) if d.history_thumbs.is_empty() => {
+                            Some(d.history.clone())
+                        }
+                        _ => None,
+                    })
+                } else {
+                    None
+                };
+                let loaded_thumbs = hist_for_thumbs.map(|h| self.load_history_thumbs(&h));
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
                     d.active_tab = tab;
                     d.toast = None;
+                    if tab == DashboardTab::History {
+                        if let Some(t) = loaded_thumbs {
+                            d.history_thumbs = t;
+                        }
+                    } else {
+                        d.history_thumbs.clear();
+                    }
+                    if tab != DashboardTab::Studio {
+                        d.preview_handle = None;
+                    }
                 }
+                self.prune_unused_memory();
                 Task::none()
             }
             DashboardMessage::Refresh => {
@@ -2415,6 +2526,7 @@ impl DesktopApp {
                 }
                 Task::none()
             }
+            DashboardMessage::QuitApp => self.update(Message::Quit),
         }
     }
 
@@ -2507,7 +2619,6 @@ impl DesktopApp {
                     }
                 };
 
-                let session_snapshot = bundle.session.clone();
                 let Some(prepared) =
                     install_capture_bundle_if_current(&self.state, generation, bundle)
                 else {
@@ -2518,7 +2629,7 @@ impl DesktopApp {
                 let language = self.state.settings.read().language.clone();
                 let overlay_state = OverlayViewState::from_session(
                     Arc::clone(&self.state),
-                    &session_snapshot,
+                    prepared.session,
                     prepared.generation,
                     prepared.physical_bounds,
                     prepared.capture_and_copy,
@@ -2667,15 +2778,26 @@ impl DesktopApp {
                     Ok(outcome) => {
                         self.refresh_open_dashboard();
                         if let Some(pin) = outcome.pin {
-                            return self.open_pin_window(pin);
+                            let t = self.open_pin_window(pin);
+                            self.prune_unused_memory();
+                            return t;
                         }
+                        self.prune_unused_memory();
                         if outcome.restore_focus {
                             if let Some(hwnd) = outcome.previous_foreground_window {
                                 self.state.platform.restore_foreground_window(hwnd);
                             }
                         }
                     }
-                    Err(err) => warn!(error = %err, "capture commit failed"),
+                    Err(err) => {
+                        warn!(error = %err, "capture commit failed");
+                        self.prune_unused_memory();
+                        if let Some(dash_id) = self.dashboard_window_id {
+                            if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&dash_id) {
+                                d.toast = Some(format!("Capture failed: {err}"));
+                            }
+                        }
+                    }
                 }
                 Task::none()
             }
@@ -2686,24 +2808,28 @@ impl DesktopApp {
                 if let Some(hwnd) = cancel_capture_session(&self.state) {
                     self.state.platform.restore_foreground_window(hwnd);
                 }
+                self.prune_unused_memory();
                 close_task
             }
 
             // Pin window events
             Message::PinWindowOpened(win_id, pin_id) => {
-                let ct = self
-                    .windows
-                    .get(&win_id)
-                    .and_then(|wk| match wk {
-                        WindowKind::Pin(p) if p.pin.id == pin_id => Some(p.pin.click_through),
-                        _ => None,
-                    })
-                    .unwrap_or(false);
-                if ct {
-                    self.apply_pin_passthrough(win_id, true)
-                } else {
-                    Task::none()
+                let info = self.windows.get(&win_id).and_then(|wk| match wk {
+                    WindowKind::Pin(p) if p.pin.id == pin_id => {
+                        Some((p.pin.click_through, p.pin.opacity))
+                    }
+                    _ => None,
+                });
+                let mut tasks = vec![window::gain_focus(win_id)];
+                if let Some((ct, opacity)) = info {
+                    if opacity < 0.999 {
+                        tasks.push(self.apply_pin_opacity(win_id, opacity));
+                    }
+                    if ct {
+                        tasks.push(self.apply_pin_passthrough(win_id, true));
+                    }
                 }
+                Task::batch(tasks)
             }
             Message::Pin(win_id, msg) => self.handle_pin_message(win_id, msg),
             Message::PinOcrFinished(win_id, res) => {
@@ -2771,6 +2897,15 @@ impl DesktopApp {
                 }
                 Err(err) => {
                     warn!(error = %err, "pin_from_clipboard failed");
+                    if let Some(dash_id) = self.dashboard_window_id {
+                        if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&dash_id) {
+                            let lang = d.settings.language.clone();
+                            d.toast = Some(format!(
+                                "{}: {err}",
+                                tr(&lang, "剪贴板贴图失败", "Pin from clipboard failed")
+                            ));
+                        }
+                    }
                     Task::none()
                 }
             },
@@ -2875,7 +3010,7 @@ impl DesktopApp {
                     self.refresh_open_dashboard();
                     return window::gain_focus(id);
                 }
-                let dash_state = self.build_dashboard_state();
+                let dash_state = self.build_dashboard_state(false);
                 let settings = window::Settings {
                     size: Size::new(1020.0, 720.0),
                     min_size: Some(Size::new(820.0, 560.0)),
@@ -2920,46 +3055,115 @@ impl DesktopApp {
             // Longshot
             Message::StartLongshot(region) => {
                 let close_task = self.close_overlay_window();
-                let _ = cancel_capture_session(&self.state);
-                std::thread::sleep(Duration::from_millis(45));
-                match ops::start_long_screenshot(
-                    &self.state,
-                    region,
-                    StitchDirection::Vertical,
-                    true,
-                ) {
-                    Ok((upd, preview)) => {
-                        let lang = self.state.settings.read().language.clone();
-                        let ls_state = LongshotViewState::new(lang, true, preview, &upd);
-                        if let Some(old_id) = self.longshot_window_id.take() {
-                            self.windows.remove(&old_id);
-                            let _ = window::close::<Message>(old_id);
-                        }
-                        let settings = window::Settings {
-                            size: Size::new(500.0, 680.0),
-                            position: window::Position::Specific(Point::new(60.0, 60.0)),
-                            level: window::Level::AlwaysOnTop,
-                            exit_on_close_request: false,
-                            ..window::Settings::default()
-                        };
-                        let (win_id, open_task) = window::open(settings);
-                        self.longshot_window_id = Some(win_id);
-                        self.windows
-                            .insert(win_id, WindowKind::Longshot(Box::new(ls_state)));
-                        Task::batch([close_task, open_task.discard()])
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "start_long_screenshot failed");
-                        close_task
-                    }
-                }
+                let target_hwnd = cancel_capture_session(&self.state);
+                let app_state = Arc::clone(&self.state);
+
+                // Close overlay FIRST so DWM fully removes it before capturing frame 1!
+                let init_task = Task::perform(
+                    async move {
+                        let (tx, rx) = iced::futures::channel::oneshot::channel();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(200));
+                            if let Some(hwnd) = target_hwnd {
+                                app_state.platform.restore_foreground_window(hwnd);
+                                std::thread::sleep(Duration::from_millis(60));
+                            }
+                            let res = ops::start_long_screenshot(
+                                &app_state,
+                                region,
+                                StitchDirection::Vertical,
+                                true,
+                            );
+                            let _ = tx.send(res);
+                        });
+                        rx.await
+                            .unwrap_or_else(|_| Err("longshot initialization cancelled".into()))
+                    },
+                    move |result| Message::LongshotStarted {
+                        region,
+                        target_hwnd,
+                        result,
+                    },
+                );
+                Task::batch([close_task, init_task])
             }
+            Message::LongshotStarted {
+                region,
+                target_hwnd,
+                result,
+            } => match result {
+                Ok((upd, preview)) => {
+                    let lang = self.state.settings.read().language.clone();
+                    let ls_state = LongshotViewState::new(lang, target_hwnd, true, preview, &upd);
+                    let mut tasks = Vec::new();
+                    if let Some(old_id) = self.longshot_window_id.take() {
+                        self.windows.remove(&old_id);
+                        tasks.push(window::close(old_id));
+                    }
+
+                    // Place Longshot preview window OUTSIDE the selected scroll region so it
+                    // never occludes the captured area or intercepts mouse wheel events!
+                    let win_w = 420.0_f32;
+                    let win_h = 620.0_f32;
+                    let monitors = self.state.platform.enumerate_monitors().unwrap_or_default();
+                    let vb = if monitors.is_empty() {
+                        LogicalRect::new(0.0, 0.0, 1920.0, 1080.0)
+                    } else {
+                        pxpaste_core::geometry::virtual_desktop_bounds(&monitors)
+                    };
+                    let right_x = region.x + region.width + 16.0;
+                    let left_x = region.x - win_w as f64 - 16.0;
+                    let pos_x = if right_x + win_w as f64 <= vb.x + vb.width {
+                        right_x
+                    } else if left_x >= vb.x {
+                        left_x
+                    } else {
+                        (vb.x + vb.width - win_w as f64 - 12.0).max(vb.x)
+                    };
+                    let pos_y = region.y.clamp(
+                        vb.y + 12.0,
+                        (vb.y + vb.height - win_h as f64 - 12.0).max(vb.y),
+                    );
+
+                    let settings = window::Settings {
+                        size: Size::new(win_w, win_h),
+                        position: window::Position::Specific(Point::new(
+                            pos_x as f32,
+                            pos_y as f32,
+                        )),
+                        level: window::Level::AlwaysOnTop,
+                        exit_on_close_request: false,
+                        ..window::Settings::default()
+                    };
+                    let (win_id, open_task) = window::open(settings);
+                    self.longshot_window_id = Some(win_id);
+                    self.windows
+                        .insert(win_id, WindowKind::Longshot(Box::new(ls_state)));
+                    tasks.push(open_task.discard());
+                    Task::batch(tasks)
+                }
+                Err(e) => {
+                    warn!(error = %e, "start_long_screenshot failed");
+                    if let Some(dash_id) = self.dashboard_window_id {
+                        if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&dash_id) {
+                            d.toast = Some(format!("Longshot failed: {e}"));
+                        }
+                    }
+                    Task::none()
+                }
+            },
             Message::Longshot(win_id, lmsg) => {
                 if self.longshot_window_id != Some(win_id) {
                     return Task::none();
                 }
                 match lmsg {
                     LongshotMessage::CaptureStep => {
+                        if let Some(WindowKind::Longshot(ls)) = self.windows.get_mut(&win_id) {
+                            if ls.step_in_flight {
+                                return Task::none();
+                            }
+                            ls.step_in_flight = true;
+                        }
                         let app_state = Arc::clone(&self.state);
                         Task::perform(
                             async move {
@@ -2975,8 +3179,16 @@ impl DesktopApp {
                         )
                     }
                     LongshotMessage::ToggleAutoScroll => {
+                        let mut target_to_focus = None;
                         if let Some(WindowKind::Longshot(ls)) = self.windows.get_mut(&win_id) {
                             ls.auto_scrolling = !ls.auto_scrolling;
+                            ls.consecutive_duplicates = 0;
+                            if ls.auto_scrolling {
+                                target_to_focus = ls.target_hwnd;
+                            }
+                        }
+                        if let Some(hwnd) = target_to_focus {
+                            self.state.platform.restore_foreground_window(hwnd);
                         }
                         Task::none()
                     }
@@ -3005,6 +3217,7 @@ impl DesktopApp {
                         let close_t = self.close_longshot_window();
                         let _ = ops::finish_long_screenshot(&self.state, "copy", None, None);
                         self.refresh_open_dashboard();
+                        self.prune_unused_memory();
                         close_t
                     }
                     LongshotMessage::FinishSavePng => Task::perform(
@@ -3042,11 +3255,27 @@ impl DesktopApp {
                 }
             }
             Message::LongshotAutoTick => {
+                let target_hwnd = if let Some(wid) = self.longshot_window_id {
+                    if let Some(WindowKind::Longshot(ls)) = self.windows.get_mut(&wid) {
+                        if !ls.auto_scrolling || ls.step_in_flight {
+                            return Task::none();
+                        }
+                        ls.step_in_flight = true;
+                        ls.target_hwnd
+                    } else {
+                        return Task::none();
+                    }
+                } else {
+                    return Task::none();
+                };
                 let app_state = Arc::clone(&self.state);
                 Task::perform(
                     async move {
                         let (tx, rx) = iced::futures::channel::oneshot::channel();
                         std::thread::spawn(move || {
+                            if let Some(hwnd) = target_hwnd {
+                                app_state.platform.restore_foreground_window(hwnd);
+                            }
                             let r = ops::capture_long_screenshot_step(&app_state, Some(-360));
                             let _ = tx.send(r);
                         });
@@ -3059,10 +3288,18 @@ impl DesktopApp {
             Message::LongshotStepFinished(res) => {
                 if let Some(wid) = self.longshot_window_id {
                     if let Some(WindowKind::Longshot(ls)) = self.windows.get_mut(&wid) {
+                        ls.step_in_flight = false;
                         match res {
                             Ok((upd, preview)) => {
-                                let ended = ls.auto_scrolling
-                                    && upd.status == StitchFrameStatus::DuplicateIgnored;
+                                if ls.auto_scrolling
+                                    && upd.status == StitchFrameStatus::DuplicateIgnored
+                                {
+                                    ls.consecutive_duplicates =
+                                        ls.consecutive_duplicates.saturating_add(1);
+                                } else {
+                                    ls.consecutive_duplicates = 0;
+                                }
+                                let ended = ls.auto_scrolling && ls.consecutive_duplicates >= 2;
                                 if ended {
                                     ls.auto_scrolling = false;
                                 }
@@ -3267,6 +3504,37 @@ impl DesktopApp {
                 Task::none()
             }
 
+            Message::WindowCloseRequested(win_id) => {
+                let removed = self.windows.remove(&win_id);
+                if self.overlay_window_id == Some(win_id) {
+                    self.overlay_window_id = None;
+                    if !self.committing {
+                        if let Some(hwnd) = cancel_capture_session(&self.state) {
+                            self.state.platform.restore_foreground_window(hwnd);
+                        }
+                    }
+                } else if self.dock_window_id == Some(win_id) {
+                    self.dock_window_id = None;
+                } else if self.dashboard_window_id == Some(win_id) {
+                    self.dashboard_window_id = None;
+                } else if self.longshot_window_id == Some(win_id) {
+                    self.longshot_window_id = None;
+                    ops::cancel_long_screenshot(&self.state);
+                } else if self.recorder_window_id == Some(win_id) {
+                    self.recorder_window_id = None;
+                } else if let Some(WindowKind::Pin(pv)) = removed {
+                    self.pin_windows.remove(&pv.pin.id);
+                    let _ = ops::close_pin_record(&self.state, &pv.pin.id);
+                    self.refresh_open_dashboard();
+                }
+                self.prune_unused_memory();
+                // If system tray failed to initialize and no windows remain, exit cleanly instead of stranding a hidden process.
+                if self.tray.is_none() && self.windows.is_empty() {
+                    return iced::exit();
+                }
+                window::close(win_id)
+            }
+
             Message::WindowClosed(win_id) => {
                 let removed = self.windows.remove(&win_id);
                 if self.overlay_window_id == Some(win_id) {
@@ -3290,6 +3558,7 @@ impl DesktopApp {
                     let _ = ops::close_pin_record(&self.state, &pv.pin.id);
                     self.refresh_open_dashboard();
                 }
+                self.prune_unused_memory();
                 Task::none()
             }
 
@@ -3408,7 +3677,10 @@ impl DesktopApp {
             {
                 if let Some(pt) = self.active_overlay().and_then(|ov| ov.cursor_logical) {
                     if let Some(c) = self.active_overlay().and_then(|ov| {
-                        pxpaste_core::geometry::sample_pixel_at_logical_point(&ov.snapshots, pt)
+                        pxpaste_core::geometry::sample_pixel_at_logical_point(
+                            &ov.session.snapshots,
+                            pt,
+                        )
                     }) {
                         let cancel_t = self.update(Message::CancelCapture);
                         if let Ok(pin) = ops::pin_color(&self.state, c.r, c.g, c.b) {

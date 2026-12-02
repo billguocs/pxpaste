@@ -9,7 +9,9 @@ use pxpaste_core::geometry::{LogicalRect, MonitorInfo, MonitorRotation, Physical
 use pxpaste_media::ocr::OcrResult;
 use tracing::{debug, warn};
 use windows::core::{w, PWSTR};
-use windows::Win32::Foundation::{GlobalFree, BOOL, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{
+    GlobalFree, BOOL, COLORREF, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT,
+};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
@@ -39,7 +41,7 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
-use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -56,10 +58,11 @@ use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, SetCursorPos, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    GWL_EXSTYLE, HWND_TOPMOST, MONITORINFOF_PRIMARY, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    IsWindowVisible, SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA, MONITORINFOF_PRIMARY,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 use crate::{
@@ -915,6 +918,27 @@ impl PlatformBackend for WindowsBackend {
         Ok(())
     }
 
+    fn set_window_opacity(&self, native_handle: isize, opacity: f64) -> PlatformResult<()> {
+        if native_handle == 0 {
+            return Err(PlatformError::WindowOp("null HWND".into()));
+        }
+        let clamped = opacity.clamp(0.15, 1.0);
+        let alpha = (clamped * 255.0).round().clamp(38.0, 255.0) as u8;
+        unsafe {
+            let hwnd = HWND(native_handle as *mut std::ffi::c_void);
+            let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if alpha < 255 {
+                if (current & (WS_EX_LAYERED.0 as isize)) == 0 {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, current | (WS_EX_LAYERED.0 as isize));
+                }
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+            } else if (current & (WS_EX_LAYERED.0 as isize)) != 0 {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            }
+        }
+        Ok(())
+    }
+
     fn position_overlay_window(
         &self,
         native_handle: isize,
@@ -1000,7 +1024,16 @@ impl PlatformBackend for WindowsBackend {
                     }
                 }
 
-                // 2. Try CF_DIB
+                // 2. Try CF_DIBV5 (used by Chromium, Snipping Tool, Paint, WeChat)
+                if IsClipboardFormatAvailable(CF_DIBV5.0 as u32).is_ok() {
+                    if let Some(bytes) = read_clipboard_bytes(CF_DIBV5.0 as u32) {
+                        if let Some(img) = decode_cf_dib(&bytes) {
+                            return Ok(Some(ClipboardPayload::Image(img)));
+                        }
+                    }
+                }
+
+                // 3. Try CF_DIB
                 if IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok() {
                     if let Some(bytes) = read_clipboard_bytes(CF_DIB.0 as u32) {
                         if let Some(img) = decode_cf_dib(&bytes) {
@@ -1242,7 +1275,15 @@ fn decode_cf_dib(bytes: &[u8]) -> Option<RgbaImage> {
     let dyn_img = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp).ok()?;
     let rgba = dyn_img.to_rgba8();
     let (w, h) = rgba.dimensions();
-    Some(RgbaImage::new(w, h, rgba.into_raw()))
+    let mut raw = rgba.into_raw();
+    // Many Windows apps place 32-bit XRGB DIBs with alpha=0 on every pixel; normalize to opaque.
+    let all_zero_alpha = !raw.is_empty() && raw.as_chunks::<4>().0.iter().all(|px| px[3] == 0);
+    if all_zero_alpha {
+        for px in raw.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+    }
+    Some(RgbaImage::new(w, h, raw))
 }
 
 #[cfg(test)]

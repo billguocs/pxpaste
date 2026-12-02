@@ -1,4 +1,5 @@
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::Utc;
@@ -34,6 +35,7 @@ pub struct CapturedDesktopBundle {
 pub struct PreparedCapture {
     pub generation: u64,
     pub session_id: String,
+    pub session: Arc<CaptureSession>,
     pub virtual_bounds: LogicalRect,
     pub physical_bounds: PhysicalRect,
     pub metrics: CaptureMetrics,
@@ -132,11 +134,12 @@ pub fn install_capture_bundle_if_current(
         return None;
     }
 
-    let session_id = bundle.session.id.clone();
-    let virtual_bounds = bundle.session.virtual_bounds;
-    let metrics = bundle.session.metrics.clone();
+    let session = Arc::new(bundle.session);
+    let session_id = session.id.clone();
+    let virtual_bounds = session.virtual_bounds;
+    let metrics = session.metrics.clone();
 
-    *state.capture_session.lock() = Some(bundle.session);
+    *state.capture_session.lock() = Some(Arc::clone(&session));
     *state.last_metrics.lock() = Some(metrics.clone());
     *state.capture_started_at.lock() = Some(bundle.started_at);
     state
@@ -146,6 +149,7 @@ pub fn install_capture_bundle_if_current(
     Some(PreparedCapture {
         generation: expected_generation,
         session_id,
+        session,
         virtual_bounds,
         physical_bounds: bundle.physical_bounds,
         metrics,

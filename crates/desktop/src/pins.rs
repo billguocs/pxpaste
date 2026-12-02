@@ -264,13 +264,8 @@ impl canvas::Program<PinMessage> for PinImageCanvas<'_> {
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::from_rgb8(15, 18, 26));
-
-        if let Some(ref handle) = self.state.image_handle {
-            frame.draw_image(
-                Rectangle::with_size(bounds.size()),
-                canvas::Image::new(handle).opacity(self.state.pin.opacity as f32),
-            );
+        if self.state.image_handle.is_none() {
+            frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::from_rgb8(15, 18, 26));
         }
 
         let sx = bounds.width as f64 / self.state.source_width.max(1) as f64;
@@ -414,12 +409,31 @@ impl canvas::Program<PinMessage> for PinImageCanvas<'_> {
 
 pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
     let lang = &state.language;
-    let base: Element<'_, PinMessage> = match &state.pin.content {
+    let mut layers: Vec<Element<'_, PinMessage>> = match &state.pin.content {
         PinContent::Image { .. } | PinContent::LiveWindow { .. } => {
-            canvas(PinImageCanvas { state })
+            let overlay_canvas: Element<'_, PinMessage> = canvas(PinImageCanvas { state })
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .into()
+                .into();
+            if let Some(ref handle) = state.image_handle {
+                let bg_img: Element<'_, PinMessage> = container(
+                    iced_image::Image::new(handle.clone())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .content_fit(iced::ContentFit::Fill)
+                        .opacity(state.pin.opacity as f32),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb8(15, 18, 26))),
+                    ..Default::default()
+                })
+                .into();
+                vec![bg_img, overlay_canvas]
+            } else {
+                vec![overlay_canvas]
+            }
         }
         PinContent::Text {
             text: content,
@@ -438,7 +452,7 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_| card_style());
-            wrap_card_events(body.into())
+            vec![wrap_card_events(body.into())]
         }
         PinContent::Color {
             r,
@@ -471,7 +485,7 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
             ]
             .width(Length::Fill)
             .height(Length::Fill);
-            wrap_card_events(card.into())
+            vec![wrap_card_events(card.into())]
         }
         PinContent::Files { paths } => {
             let mut list = column![text(format!(
@@ -494,7 +508,7 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .style(|_| card_style());
-            wrap_card_events(body.into())
+            vec![wrap_card_events(body.into())]
         }
         PinContent::Formula { latex, font_size } => {
             let body = container(
@@ -521,7 +535,7 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_| card_style());
-            wrap_card_events(body.into())
+            vec![wrap_card_events(body.into())]
         }
         PinContent::Html { plain_fallback, .. } => {
             let body = container(scrollable(
@@ -533,7 +547,7 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_| card_style());
-            wrap_card_events(body.into())
+            vec![wrap_card_events(body.into())]
         }
         PinContent::Animated { blob_path, .. } => {
             let body = container(
@@ -545,11 +559,9 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_| card_style());
-            wrap_card_events(body.into())
+            vec![wrap_card_events(body.into())]
         }
     };
-
-    let mut layers: Vec<Element<'_, PinMessage>> = vec![base];
 
     // HUD pill (zoom / opacity / status)
     if let Some((ref msg, ts)) = state.hud {

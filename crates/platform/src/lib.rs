@@ -130,6 +130,12 @@ pub trait PlatformBackend: Send + Sync {
     /// Toggles OS-level mouse click-through on a native window handle (HWND on Windows).
     fn set_window_click_through(&self, native_handle: isize, enabled: bool) -> PlatformResult<()>;
 
+    /// Applies OS-level window opacity (0.15..=1.0) on a native window handle without requiring
+    /// a transparent GPU swapchain (avoids mixed opaque/transparent wgpu compositor conflicts on Windows).
+    fn set_window_opacity(&self, _native_handle: isize, _opacity: f64) -> PlatformResult<()> {
+        Ok(())
+    }
+
     /// Atomically positions and sizes a frameless capture overlay window to cover the exact
     /// physical virtual desktop bounds (prevents Windows mixed-DPI WM_DPICHANGED clamping/rescaling).
     fn position_overlay_window(
