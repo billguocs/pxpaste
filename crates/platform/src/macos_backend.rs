@@ -3,9 +3,11 @@ use std::sync::Mutex;
 
 use core_graphics::display::{CGDisplay, CGGetActiveDisplayList};
 use objc2::rc::Retained;
-use objc2_app_kit::{
-    NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSSpeechSynthesizer,
-};
+use objc2::AnyThread;
+// Retain the existing AppKit speech backend for this release.
+#[allow(deprecated)]
+use objc2_app_kit::NSSpeechSynthesizer;
+use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString};
 use objc2_foundation::{NSData, NSString, NSURL};
 use pxpaste_core::document::{MonitorSnapshot, RgbaImage, WindowCandidate};
 use pxpaste_core::geometry::{LogicalRect, MonitorInfo, MonitorRotation, PhysicalRect};
@@ -23,6 +25,7 @@ extern "C" {
 
 static ACTIVE_SYNTH: Mutex<Option<usize>> = Mutex::new(None);
 
+#[derive(Default)]
 pub struct MacOsBackend;
 
 impl MacOsBackend {
@@ -268,8 +271,9 @@ impl PlatformBackend for MacOsBackend {
     }
 
     /// Native AppKit `NSSpeechSynthesizer::availableVoices` (no external shell commands).
+    #[allow(deprecated)]
     fn list_tts_voices(&self) -> PlatformResult<Vec<TtsVoiceInfo>> {
-        let voices = unsafe { NSSpeechSynthesizer::availableVoices() };
+        let voices = NSSpeechSynthesizer::availableVoices();
         let mut out = Vec::new();
         for voice_id in voices.iter() {
             let id = voice_id.to_string();
@@ -284,29 +288,27 @@ impl PlatformBackend for MacOsBackend {
     }
 
     /// Native AppKit `NSSpeechSynthesizer` speech playback (no `say` / `killall`).
+    #[allow(deprecated)]
     fn speak_text(&self, text: &str, voice: Option<&str>) -> PlatformResult<()> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return Err(PlatformError::Tts("cannot speak empty text".into()));
         }
         self.stop_speaking()?;
-        unsafe {
-            let voice_ns = voice.map(NSString::from_str);
-            let synth: Option<Retained<NSSpeechSynthesizer>> = NSSpeechSynthesizer::initWithVoice(
-                NSSpeechSynthesizer::alloc(),
-                voice_ns.as_deref(),
-            );
-            let synth = synth.unwrap_or_else(|| NSSpeechSynthesizer::new());
-            let ns_text = NSString::from_str(trimmed);
-            synth.startSpeakingString(&ns_text);
-            let raw_ptr = Retained::into_raw(synth) as usize;
-            if let Ok(mut guard) = ACTIVE_SYNTH.lock() {
-                *guard = Some(raw_ptr);
-            }
+        let voice_ns = voice.map(NSString::from_str);
+        let synth: Option<Retained<NSSpeechSynthesizer>> =
+            NSSpeechSynthesizer::initWithVoice(NSSpeechSynthesizer::alloc(), voice_ns.as_deref());
+        let synth = synth.unwrap_or_else(NSSpeechSynthesizer::new);
+        let ns_text = NSString::from_str(trimmed);
+        synth.startSpeakingString(&ns_text);
+        let raw_ptr = Retained::into_raw(synth) as usize;
+        if let Ok(mut guard) = ACTIVE_SYNTH.lock() {
+            *guard = Some(raw_ptr);
         }
         Ok(())
     }
 
+    #[allow(deprecated)]
     fn stop_speaking(&self) -> PlatformResult<()> {
         if let Ok(mut guard) = ACTIVE_SYNTH.lock() {
             if let Some(raw_ptr) = guard.take() {
@@ -322,6 +324,7 @@ impl PlatformBackend for MacOsBackend {
         Ok(())
     }
 
+    #[allow(deprecated)]
     fn export_tts_wav(
         &self,
         text: &str,
@@ -332,22 +335,18 @@ impl PlatformBackend for MacOsBackend {
         if trimmed.is_empty() {
             return Err(PlatformError::Tts("cannot export empty text".into()));
         }
-        unsafe {
-            let voice_ns = voice.map(NSString::from_str);
-            let synth = NSSpeechSynthesizer::initWithVoice(
-                NSSpeechSynthesizer::alloc(),
-                voice_ns.as_deref(),
-            )
-            .unwrap_or_else(|| NSSpeechSynthesizer::new());
-            let ns_text = NSString::from_str(trimmed);
-            let path_ns = NSString::from_str(&out_path.display().to_string());
-            let url = NSURL::fileURLWithPath(&path_ns);
-            let ok = synth.startSpeakingString_toURL(&ns_text, &url);
-            if !ok {
-                return Err(PlatformError::Tts(
-                    "NSSpeechSynthesizer::startSpeakingString_toURL failed".into(),
-                ));
-            }
+        let voice_ns = voice.map(NSString::from_str);
+        let synth =
+            NSSpeechSynthesizer::initWithVoice(NSSpeechSynthesizer::alloc(), voice_ns.as_deref())
+                .unwrap_or_else(NSSpeechSynthesizer::new);
+        let ns_text = NSString::from_str(trimmed);
+        let path_ns = NSString::from_str(&out_path.display().to_string());
+        let url = NSURL::fileURLWithPath(&path_ns);
+        let ok = synth.startSpeakingString_toURL(&ns_text, &url);
+        if !ok {
+            return Err(PlatformError::Tts(
+                "NSSpeechSynthesizer::startSpeakingString_toURL failed".into(),
+            ));
         }
         Ok(std::fs::metadata(out_path)
             .map(|m| m.len() as usize)
