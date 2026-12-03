@@ -63,8 +63,8 @@ and commit all source, packaging scripts, installer definitions, and workflow fi
 Push a matching version tag, for example:
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.1.1
+git push origin v0.1.1
 ```
 
 `Release` verifies the tag against the workspace version, runs the same CI builds,
