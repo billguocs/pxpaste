@@ -298,7 +298,7 @@ impl PlatformBackend for MacOsBackend {
         let voice_ns = voice.map(NSString::from_str);
         let synth: Option<Retained<NSSpeechSynthesizer>> =
             NSSpeechSynthesizer::initWithVoice(NSSpeechSynthesizer::alloc(), voice_ns.as_deref());
-        let synth = synth.unwrap_or_else(NSSpeechSynthesizer::new);
+        let synth = synth.unwrap_or_default();
         let ns_text = NSString::from_str(trimmed);
         synth.startSpeakingString(&ns_text);
         let raw_ptr = Retained::into_raw(synth) as usize;
@@ -338,7 +338,7 @@ impl PlatformBackend for MacOsBackend {
         let voice_ns = voice.map(NSString::from_str);
         let synth =
             NSSpeechSynthesizer::initWithVoice(NSSpeechSynthesizer::alloc(), voice_ns.as_deref())
-                .unwrap_or_else(NSSpeechSynthesizer::new);
+                .unwrap_or_default();
         let ns_text = NSString::from_str(trimmed);
         let path_ns = NSString::from_str(&out_path.display().to_string());
         let url = NSURL::fileURLWithPath(&path_ns);
