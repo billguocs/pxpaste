@@ -368,7 +368,11 @@ impl canvas::Program<OverlayMessage> for OverlayBackgroundCanvas<'_> {
                 let dst = self
                     .state
                     .logical_rect_to_local(layer.monitor.logical_bounds, bounds);
-                frame.draw_image(dst, canvas::Image::new(&layer.handle));
+                frame.draw_image(
+                    dst,
+                    canvas::Image::new(&layer.handle)
+                        .filter_method(iced_image::FilterMethod::Nearest),
+                );
             }
         });
         vec![bg_geo]
@@ -424,7 +428,21 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
                 )
             }
             mouse::Event::CursorMoved { .. } => {
+                // Skip redundant redraws when selection is locked and user is just moving toward the toolbar.
+                if self.state.selection.is_some()
+                    && self.state.drag_mode == DragMode::None
+                    && !(self.state.active_tool == OverlayTool::Polygon
+                        && !self.state.polygon_closed
+                        && !self.state.polygon_points.is_empty())
+                {
+                    return None;
+                }
                 let pos = cursor.position_in(bounds)?;
+                if let Some(prev) = self.state.cursor_local {
+                    if (pos.x - prev.x).abs() < 1.0 && (pos.y - prev.y).abs() < 1.0 {
+                        return None;
+                    }
+                }
                 let pt = self.state.local_to_logical(pos, bounds);
                 Some(canvas::Action::publish(OverlayMessage::PointerMoved {
                     local: pos,

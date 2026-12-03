@@ -15,6 +15,7 @@ pub enum NativeSignal {
     TrayRestoreLastClosed,
     TrayToggleGroupPins,
     TrayToggleDock,
+    TrayToggleTheme,
     TrayToggleLanguage,
     TrayOpenDashboard,
     TrayQuit,
@@ -52,6 +53,7 @@ const ID_PIN_CLIP: &str = "tray_pin_clipboard";
 const ID_RESTORE_PIN: &str = "tray_restore_pin";
 const ID_TOGGLE_PINS: &str = "tray_toggle_pins";
 const ID_TOGGLE_DOCK: &str = "tray_toggle_dock";
+const ID_TOGGLE_THEME: &str = "tray_toggle_theme";
 const ID_TOGGLE_LANG: &str = "tray_toggle_lang";
 const ID_OPEN_DASHBOARD: &str = "tray_open_dashboard";
 const ID_QUIT: &str = "tray_quit";
@@ -63,6 +65,7 @@ struct TrayText {
     restore_pin: &'static str,
     toggle_pins: &'static str,
     toggle_dock: &'static str,
+    toggle_theme: &'static str,
     switch_lang: &'static str,
     open_main: &'static str,
     quit: &'static str,
@@ -78,6 +81,7 @@ fn tray_text(lang: &str) -> TrayText {
             restore_pin: "Restore Last Closed Pin",
             toggle_pins: "Show / Hide Group Pins",
             toggle_dock: "Show / Hide Floating Dock",
+            toggle_theme: "Toggle Light / Dark Theme",
             switch_lang: "Language: 简体中文",
             open_main: "Open PxPaste",
             quit: "Quit PxPaste",
@@ -91,6 +95,7 @@ fn tray_text(lang: &str) -> TrayText {
             restore_pin: "恢复上次关闭的贴图",
             toggle_pins: "显示 / 隐藏分组贴图",
             toggle_dock: "显示 / 隐藏悬浮工具栏",
+            toggle_theme: "切换日间 / 夜间模式",
             switch_lang: "切换语言: English",
             open_main: "打开主面板",
             quit: "退出 PxPaste",
@@ -110,6 +115,8 @@ fn build_menu(lang: &str) -> Result<Menu, String> {
     let toggle_pins = MenuItem::with_id(MenuId::new(ID_TOGGLE_PINS), txt.toggle_pins, true, None);
     let toggle_dock = MenuItem::with_id(MenuId::new(ID_TOGGLE_DOCK), txt.toggle_dock, true, None);
     let sep1 = PredefinedMenuItem::separator();
+    let toggle_theme =
+        MenuItem::with_id(MenuId::new(ID_TOGGLE_THEME), txt.toggle_theme, true, None);
     let toggle_lang = MenuItem::with_id(MenuId::new(ID_TOGGLE_LANG), txt.switch_lang, true, None);
     let open_main = MenuItem::with_id(MenuId::new(ID_OPEN_DASHBOARD), txt.open_main, true, None);
     let sep2 = PredefinedMenuItem::separator();
@@ -123,6 +130,7 @@ fn build_menu(lang: &str) -> Result<Menu, String> {
         &toggle_pins,
         &toggle_dock,
         &sep1,
+        &toggle_theme,
         &toggle_lang,
         &open_main,
         &sep2,
@@ -159,6 +167,7 @@ impl NativeTray {
             ID_RESTORE_PIN => emit_signal(NativeSignal::TrayRestoreLastClosed),
             ID_TOGGLE_PINS => emit_signal(NativeSignal::TrayToggleGroupPins),
             ID_TOGGLE_DOCK => emit_signal(NativeSignal::TrayToggleDock),
+            ID_TOGGLE_THEME => emit_signal(NativeSignal::TrayToggleTheme),
             ID_TOGGLE_LANG => emit_signal(NativeSignal::TrayToggleLanguage),
             ID_OPEN_DASHBOARD => emit_signal(NativeSignal::TrayOpenDashboard),
             ID_QUIT => emit_signal(NativeSignal::TrayQuit),

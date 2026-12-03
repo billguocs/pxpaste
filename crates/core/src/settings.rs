@@ -168,6 +168,19 @@ pub fn normalize_language(lang: &str) -> String {
     }
 }
 
+fn default_theme_mode() -> String {
+    "dark".to_string()
+}
+
+pub fn normalize_theme_mode(mode: &str) -> String {
+    let lower = mode.trim().to_ascii_lowercase();
+    if lower == "light" {
+        "light".to_string()
+    } else {
+        "dark".to_string()
+    }
+}
+
 fn default_ocr_language() -> String {
     "auto".to_string()
 }
@@ -184,6 +197,8 @@ fn default_true() -> bool {
 pub struct AppSettings {
     #[serde(default = "default_language")]
     pub language: String,
+    #[serde(default = "default_theme_mode")]
+    pub theme_mode: String,
     pub shortcuts: ShortcutSettings,
     pub default_export_format: ExportFormat,
     pub jpeg_quality: u8,
@@ -215,6 +230,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             language: default_language(),
+            theme_mode: default_theme_mode(),
             shortcuts: ShortcutSettings::default(),
             default_export_format: ExportFormat::Png,
             jpeg_quality: 92,

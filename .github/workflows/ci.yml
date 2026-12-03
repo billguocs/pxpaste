@@ -4,36 +4,104 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
 
 jobs:
   windows-x64:
-    runs-on: windows-latest
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.1
-        with:
-          components: rustfmt,clippy
+      - name: Install repository Rust toolchain
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-      - run: cargo build --release -p pxpaste
-      - run: powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-nsis.ps1 -SkipCargoBuild
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --release -p pxpaste
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install WiX and NSIS
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          if ($LASTEXITCODE -ne 0) { throw 'WiX installation failed' }
+          choco install nsis --version=3.11 -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS installation failed' }
+      - name: Package Windows release
+        run: |
+          ./scripts/build-windows-portable.ps1 -SkipCargoBuild
+          ./scripts/build-windows-msi.ps1 -SkipCargoBuild
+          ./scripts/build-windows-nsis.ps1 -SkipCargoBuild
+      - name: Collect and verify Windows artifacts
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $metadataJson = cargo metadata --locked --no-deps --format-version 1
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to read Cargo package version' }
+          $version = (($metadataJson | ConvertFrom-Json).packages | Where-Object { $_.name -eq 'pxpaste' }).version
+          foreach ($package in @("portable/PxPaste_${version}_x64-portable.zip", "msi/PxPaste_${version}_x64.msi", "nsis/PxPaste_${version}_x64-setup.exe")) {
+            $file = Get-Item "target/release/bundle/$package" -ErrorAction Stop
+            if ($file.Length -eq 0) { throw "Empty release package: $package" }
+            Copy-Item -LiteralPath $file.FullName -Destination dist
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)" | Set-Content "dist/$($file.Name).sha256" -Encoding ascii
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
 
   macos-targets:
+    name: macOS (${{ matrix.target }})
+    timeout-minutes: 90
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - runner: macos-14
+          - runner: macos-15
             target: aarch64-apple-darwin
-          - runner: macos-13
+          - runner: macos-15-intel
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Install repository Rust toolchain and target
+        run: |
+          rustup show active-toolchain
+          rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
         with:
-          targets: ${{ matrix.target }}
-          components: rustfmt,clippy
-      - run: cargo clippy --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
-      - run: cargo test --workspace --target ${{ matrix.target }}
-      - run: cargo build --release -p pxpaste --target ${{ matrix.target }}
+          key: ${{ matrix.target }}
+      - run: cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
+      - run: cargo test --locked --workspace --target ${{ matrix.target }}
+      - name: Build and package macOS release
+        run: bash scripts/build-macos-bundle.sh ${{ matrix.target }}
+      - name: Collect and verify macOS artifacts
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/bundle/macos/*.dmg dist/
+          cd dist
+          for file in *.dmg; do
+            test -s "$file"
+            hdiutil verify "$file"
+            shasum -a 256 "$file" > "$file.sha256"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14

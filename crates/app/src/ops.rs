@@ -12,7 +12,7 @@ use pxpaste_core::compositor::composite_document;
 use pxpaste_core::document::{CaptureMetrics, ImageDocument, RgbaImage};
 use pxpaste_core::geometry::{LogicalRect, MonitorInfo};
 use pxpaste_core::pin::{HistoryEntry, PinContent, PinGroup, PinItem};
-use pxpaste_core::settings::{normalize_language, AppSettings, ExportFormat};
+use pxpaste_core::settings::{normalize_language, normalize_theme_mode, AppSettings, ExportFormat};
 use pxpaste_media::barcode::{decode_barcodes, DecodedBarcode};
 use pxpaste_media::exporters::{render_translation_backfill, TranslationDocument};
 use pxpaste_media::inpaint::{find_matching_regions, inpaint_mask_patch};
@@ -85,6 +85,7 @@ pub fn get_diagnostics(state: &AppState) -> DiagnosticsSnapshot {
 
 pub fn save_settings(state: &AppState, mut settings: AppSettings) -> Result<AppSettings, String> {
     settings.language = normalize_language(&settings.language);
+    settings.theme_mode = normalize_theme_mode(&settings.theme_mode);
     state
         .storage
         .lock()

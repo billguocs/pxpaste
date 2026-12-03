@@ -16,6 +16,7 @@ use pxpaste_media::ocr::OcrResult;
 
 use crate::i18n::tr;
 use crate::overlay_draw::{rgba_to_iced, PALETTE};
+use crate::theme_ui::{palette, UiPalette};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinTool {
@@ -60,8 +61,11 @@ pub enum PinMessage {
 pub struct PinViewState {
     pub pin: PinItem,
     pub language: String,
+    pub is_light: bool,
+    pub hovered: bool,
     pub groups: Vec<PinGroup>,
     pub image_handle: Option<iced_image::Handle>,
+    pub last_frame_sig: Option<(u32, u32, u64)>,
     pub source_width: u32,
     pub source_height: u32,
     pub annotating: bool,
@@ -88,15 +92,23 @@ impl PinViewState {
         initial_image: Option<RgbaImage>,
         groups: Vec<PinGroup>,
         language: String,
+        is_light: bool,
     ) -> Self {
-        let (sw, sh, handle) = if let Some(img) = initial_image {
+        let (sw, sh, handle, sig) = if let Some(img) = initial_image {
             let w = img.width;
             let h = img.height;
-            (w, h, Some(iced_image::Handle::from_rgba(w, h, img.pixels)))
+            let sig = Some((w, h, fast_frame_hash(&img.pixels)));
+            (
+                w,
+                h,
+                Some(iced_image::Handle::from_rgba(w, h, img.pixels)),
+                sig,
+            )
         } else {
             (
                 pin.base_width.round().max(1.0) as u32,
                 pin.base_height.round().max(1.0) as u32,
+                None,
                 None,
             )
         };
@@ -104,8 +116,11 @@ impl PinViewState {
         Self {
             pin,
             language,
+            is_light,
+            hovered: false,
             groups,
             image_handle: handle,
+            last_frame_sig: sig,
             source_width: sw,
             source_height: sh,
             annotating: false,
@@ -130,9 +145,29 @@ impl PinViewState {
     pub fn set_image(&mut self, img: RgbaImage) {
         self.source_width = img.width;
         self.source_height = img.height;
+        self.last_frame_sig = Some((img.width, img.height, fast_frame_hash(&img.pixels)));
         self.image_handle = Some(iced_image::Handle::from_rgba(
             img.width, img.height, img.pixels,
         ));
+    }
+
+    /// Updates a live-window pin frame while rejecting transient blank DWM glitch frames
+    /// and skipping GPU texture re-uploads when pixel content is unchanged (prevents flicker).
+    pub fn set_live_frame(&mut self, img: RgbaImage) -> bool {
+        if self.image_handle.is_some() && is_frame_all_black(&img.pixels) {
+            return false;
+        }
+        let sig = (img.width, img.height, fast_frame_hash(&img.pixels));
+        if self.last_frame_sig == Some(sig) {
+            return false;
+        }
+        self.source_width = img.width;
+        self.source_height = img.height;
+        self.last_frame_sig = Some(sig);
+        self.image_handle = Some(iced_image::Handle::from_rgba(
+            img.width, img.height, img.pixels,
+        ));
+        true
     }
 
     pub fn show_hud(&mut self, msg: impl Into<String>) {
@@ -371,13 +406,18 @@ impl canvas::Program<PinMessage> for PinImageCanvas<'_> {
             }
         }
 
-        // Crisp border indicator
+        // Crisp border indicator (lights up subtly on hover to indicate Esc will close this pin)
         let border_col = if self.state.pin.click_through {
             Color::from_rgba8(245, 158, 11, 0.85)
-        } else if self.state.annotating || self.state.ocr_select_mode {
+        } else if self.state.annotating || self.state.ocr_select_mode || self.state.hovered {
             Color::from_rgb8(56, 189, 248)
         } else {
-            Color::from_rgba8(148, 163, 184, 0.4)
+            Color::from_rgba8(148, 163, 184, 0.45)
+        };
+        let border_w = if self.state.annotating || self.state.hovered {
+            2.0
+        } else {
+            1.0
         };
         frame.stroke_rectangle(
             Point::new(0.5, 0.5),
@@ -387,7 +427,7 @@ impl canvas::Program<PinMessage> for PinImageCanvas<'_> {
             ),
             canvas::Stroke::default()
                 .with_color(border_col)
-                .with_width(if self.state.annotating { 2.0 } else { 1.0 }),
+                .with_width(border_w),
         );
 
         vec![frame.into_geometry()]
@@ -409,6 +449,8 @@ impl canvas::Program<PinMessage> for PinImageCanvas<'_> {
 
 pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
     let lang = &state.language;
+    let pal = palette(state.is_light);
+    let hovered = state.hovered;
     let mut layers: Vec<Element<'_, PinMessage>> = match &state.pin.content {
         PinContent::Image { .. } | PinContent::LiveWindow { .. } => {
             let overlay_canvas: Element<'_, PinMessage> = canvas(PinImageCanvas { state })
@@ -425,8 +467,8 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
                 )
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgb8(15, 18, 26))),
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(pal.window_bg)),
                     ..Default::default()
                 })
                 .into();
@@ -443,7 +485,7 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
                 scrollable(
                     text(content.as_str())
                         .size(*font_size as f32)
-                        .color(Color::from_rgb8(241, 245, 249)),
+                        .color(pal.text_primary),
                 )
                 .width(Length::Fill)
                 .height(Length::Fill),
@@ -451,7 +493,7 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
             .padding(12)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_| card_style());
+            .style(move |_| card_style(pal, hovered));
             vec![wrap_card_events(body.into())]
         }
         PinContent::Color {
@@ -473,15 +515,15 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
                     }),
                 container(
                     column![
-                        pin_small_btn(hex, PinMessage::CopyText(hex.clone())),
-                        pin_small_btn(rgb, PinMessage::CopyText(rgb.clone())),
-                        pin_small_btn(hsl, PinMessage::CopyText(hsl.clone())),
+                        pin_small_btn(hex, pal, PinMessage::CopyText(hex.clone())),
+                        pin_small_btn(rgb, pal, PinMessage::CopyText(rgb.clone())),
+                        pin_small_btn(hsl, pal, PinMessage::CopyText(hsl.clone())),
                     ]
                     .spacing(4)
                 )
                 .padding(8)
                 .width(Length::Fill)
-                .style(|_| card_style()),
+                .style(move |_| card_style(pal, hovered)),
             ]
             .width(Length::Fill)
             .height(Length::Fill);
@@ -494,20 +536,16 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
                 paths.len()
             ))
             .size(13)
-            .color(Color::from_rgb8(147, 197, 253))]
+            .color(pal.accent_text)]
             .spacing(4);
             for p in paths {
-                list = list.push(
-                    text(p.as_str())
-                        .size(11.5)
-                        .color(Color::from_rgb8(226, 232, 240)),
-                );
+                list = list.push(text(p.as_str()).size(11.5).color(pal.text_secondary));
             }
             let body = container(scrollable(list))
                 .padding(10)
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .style(|_| card_style());
+                .style(move |_| card_style(pal, hovered));
             vec![wrap_card_events(body.into())]
         }
         PinContent::Formula { latex, font_size } => {
@@ -515,17 +553,21 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
                 column![
                     text(tr(lang, "LaTeX 公式贴图", "LaTeX Formula Pin"))
                         .size(11.5)
-                        .color(Color::from_rgb8(147, 197, 253)),
+                        .color(pal.accent_text),
                     scrollable(
                         text(latex.as_str())
                             .size(*font_size as f32)
-                            .color(Color::from_rgb8(248, 250, 252))
+                            .color(pal.text_primary)
                     )
                     .height(Length::Fill),
                     row![
-                        pin_small_btn("LaTeX", PinMessage::CopyText(latex.clone())),
-                        pin_small_btn("Word OMML", PinMessage::CopyFormulaFormat("omml".into())),
-                        pin_small_btn("Typst", PinMessage::CopyFormulaFormat("typst".into())),
+                        pin_small_btn("LaTeX", pal, PinMessage::CopyText(latex.clone())),
+                        pin_small_btn(
+                            "Word OMML",
+                            pal,
+                            PinMessage::CopyFormulaFormat("omml".into())
+                        ),
+                        pin_small_btn("Typst", pal, PinMessage::CopyFormulaFormat("typst".into())),
                     ]
                     .spacing(6),
                 ]
@@ -534,31 +576,31 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
             .padding(12)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_| card_style());
+            .style(move |_| card_style(pal, hovered));
             vec![wrap_card_events(body.into())]
         }
         PinContent::Html { plain_fallback, .. } => {
             let body = container(scrollable(
                 text(plain_fallback.as_str())
                     .size(13)
-                    .color(Color::from_rgb8(241, 245, 249)),
+                    .color(pal.text_primary),
             ))
             .padding(10)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_| card_style());
+            .style(move |_| card_style(pal, hovered));
             vec![wrap_card_events(body.into())]
         }
         PinContent::Animated { blob_path, .. } => {
             let body = container(
                 text(format!("Animated: {blob_path}"))
                     .size(12)
-                    .color(Color::from_rgb8(226, 232, 240)),
+                    .color(pal.text_secondary),
             )
             .padding(10)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_| card_style());
+            .style(move |_| card_style(pal, hovered));
             vec![wrap_card_events(body.into())]
         }
     };
@@ -598,6 +640,7 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
             bar = bar.push(pin_tool_btn(
                 lbl,
                 state.active_tool == tool,
+                pal,
                 PinMessage::SelectTool(tool),
             ));
         }
@@ -624,15 +667,26 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
             );
         }
         bar = bar
-            .push(pin_small_btn(tr(lang, "撤销", "Undo"), PinMessage::Undo))
-            .push(pin_small_btn(tr(lang, "重做", "Redo"), PinMessage::Redo))
+            .push(pin_small_btn(
+                tr(lang, "撤销", "Undo"),
+                pal,
+                PinMessage::Undo,
+            ))
+            .push(pin_small_btn(
+                tr(lang, "重做", "Redo"),
+                pal,
+                PinMessage::Redo,
+            ))
             .push(pin_tool_btn(
                 tr(lang, "完成", "Done"),
                 true,
+                pal,
                 PinMessage::ToggleAnnotate,
             ));
 
-        let bar_card = container(bar).padding([5, 8]).style(|_| card_style());
+        let bar_card = container(bar)
+            .padding([5, 8])
+            .style(move |_| card_style(pal, false));
         let bar_y = (state.pin.display_height() as f32 - 42.0).max(6.0);
         layers.push(pin(opaque(bar_card)).x(6.0).y(bar_y).into());
     }
@@ -644,17 +698,19 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
                 pin_tool_btn(
                     tr(lang, "复制划选文字", "Copy Selected Text"),
                     true,
+                    pal,
                     PinMessage::CopyText(state.selected_ocr_text.clone()),
                 ),
                 pin_small_btn(
                     tr(lang, "退出划词", "Exit OCR"),
+                    pal,
                     PinMessage::ToggleOcrSelect
                 ),
             ]
             .spacing(6),
         )
         .padding([5, 8])
-        .style(|_| card_style());
+        .style(move |_| card_style(pal, false));
         layers.push(pin(opaque(qbar)).x(8.0).y(36.0).into());
     }
 
@@ -664,6 +720,7 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
         let mut items = column![menu_btn(
             tr(lang, "复制 (Ctrl+C)", "Copy (Ctrl+C)"),
             false,
+            pal,
             PinMessage::CopyPin
         )]
         .spacing(2);
@@ -673,11 +730,13 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
                 .push(menu_btn(
                     tr(lang, "另存为... (Ctrl+S)", "Save As... (Ctrl+S)"),
                     false,
+                    pal,
                     PinMessage::SaveAs,
                 ))
                 .push(menu_btn(
                     tr(lang, "导出 PDF...", "Export PDF..."),
                     false,
+                    pal,
                     PinMessage::SavePdf,
                 ))
                 .push(menu_btn(
@@ -687,6 +746,7 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
                         tr(lang, "标注 / 消除 / 同款马赛克", "Annotate / Erase / AutoM")
                     },
                     false,
+                    pal,
                     PinMessage::ToggleAnnotate,
                 ))
                 .push(menu_btn(
@@ -696,11 +756,13 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
                         tr(lang, "识别并划选文字 (OCR)", "Select Text (OCR)")
                     },
                     false,
+                    pal,
                     PinMessage::ToggleOcrSelect,
                 ))
                 .push(menu_btn(
                     tr(lang, "识别二维码 / 条码", "Scan QR / Barcodes"),
                     false,
+                    pal,
                     PinMessage::ScanBarcodes,
                 ));
         }
@@ -709,6 +771,7 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
             .push(menu_btn(
                 tr(lang, "重置缩放 (100%)", "Reset Zoom (100%)"),
                 false,
+                pal,
                 PinMessage::ResetZoom,
             ))
             .push(menu_btn(
@@ -718,6 +781,7 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
                     tr(lang, "开启鼠标穿透", "Enable Click-Through")
                 },
                 false,
+                pal,
                 PinMessage::ToggleClickThrough,
             ));
 
@@ -731,6 +795,7 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
                 items = items.push(menu_btn(
                     format!("{}: {}{mark}", tr(lang, "分组", "Group"), g.name),
                     false,
+                    pal,
                     PinMessage::MoveToGroup(g.id.clone()),
                 ));
             }
@@ -739,16 +804,17 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
         items = items.push(menu_btn(
             tr(lang, "关闭贴图 (Esc)", "Close Pin (Esc)"),
             true,
+            pal,
             PinMessage::ClosePin,
         ));
 
         let menu_card = container(items)
             .width(Length::Fixed(196.0))
             .padding(6)
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgba8(15, 23, 42, 0.96))),
+            .style(move |_| container::Style {
+                background: Some(Background::Color(pal.card_bg)),
                 border: Border {
-                    color: Color::from_rgba8(148, 163, 184, 0.4),
+                    color: pal.border,
                     width: 1.0,
                     radius: 8.0.into(),
                 },
@@ -772,6 +838,41 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
         .into()
 }
 
+fn fast_frame_hash(pixels: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    // Sample ~2,048 evenly spaced 4-byte pixels for <0.02ms frame change detection.
+    let total_px = pixels.len() / 4;
+    let step = (total_px / 2048).max(1) * 4;
+    let mut idx = 0usize;
+    while idx + 3 < pixels.len() {
+        let word = u32::from_le_bytes([
+            pixels[idx],
+            pixels[idx + 1],
+            pixels[idx + 2],
+            pixels[idx + 3],
+        ]);
+        h ^= word as u64;
+        h = h.wrapping_mul(0x100000001b3);
+        idx += step;
+    }
+    h ^ (pixels.len() as u64)
+}
+
+fn is_frame_all_black(pixels: &[u8]) -> bool {
+    if pixels.is_empty() {
+        return true;
+    }
+    let step = ((pixels.len() / 4) / 256).max(1) * 4;
+    let mut idx = 0usize;
+    while idx + 2 < pixels.len() {
+        if pixels[idx] > 2 || pixels[idx + 1] > 2 || pixels[idx + 2] > 2 {
+            return false;
+        }
+        idx += step;
+    }
+    true
+}
+
 fn wrap_card_events<'a>(inner: Element<'a, PinMessage>) -> Element<'a, PinMessage> {
     mouse_area(inner)
         .on_press(PinMessage::StartDrag)
@@ -780,25 +881,34 @@ fn wrap_card_events<'a>(inner: Element<'a, PinMessage>) -> Element<'a, PinMessag
         .into()
 }
 
-fn card_style() -> container::Style {
+fn card_style(pal: UiPalette, hovered: bool) -> container::Style {
     container::Style {
-        background: Some(Background::Color(Color::from_rgba8(18, 22, 32, 0.95))),
+        background: Some(Background::Color(pal.card_bg)),
         border: Border {
-            color: Color::from_rgba8(148, 163, 184, 0.32),
-            width: 1.0,
+            color: if hovered {
+                Color::from_rgb8(56, 189, 248)
+            } else {
+                pal.border
+            },
+            width: if hovered { 1.8 } else { 1.0 },
             radius: 6.0.into(),
         },
         ..Default::default()
     }
 }
 
-fn pin_small_btn<'a>(label: impl Into<String>, msg: PinMessage) -> Element<'a, PinMessage> {
-    pin_tool_btn(label, false, msg)
+fn pin_small_btn<'a>(
+    label: impl Into<String>,
+    pal: UiPalette,
+    msg: PinMessage,
+) -> Element<'a, PinMessage> {
+    pin_tool_btn(label, false, pal, msg)
 }
 
 fn pin_tool_btn<'a>(
     label: impl Into<String>,
     active: bool,
+    pal: UiPalette,
     msg: PinMessage,
 ) -> Element<'a, PinMessage> {
     button(text(label.into()).size(11.5))
@@ -807,17 +917,17 @@ fn pin_tool_btn<'a>(
         .style(move |_theme: &Theme, status| {
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
             let bg = if active {
-                Color::from_rgb8(37, 99, 235)
+                pal.accent
             } else if hovered {
-                Color::from_rgba8(51, 65, 85, 0.95)
+                pal.btn_hover
             } else {
-                Color::from_rgba8(30, 41, 59, 0.85)
+                pal.btn_bg
             };
             button::Style {
                 background: Some(Background::Color(bg)),
-                text_color: Color::from_rgb8(248, 250, 252),
+                text_color: if active { Color::WHITE } else { pal.btn_text },
                 border: Border {
-                    color: Color::from_rgba8(148, 163, 184, 0.25),
+                    color: pal.border,
                     width: 1.0,
                     radius: 4.0.into(),
                 },
@@ -830,6 +940,7 @@ fn pin_tool_btn<'a>(
 fn menu_btn<'a>(
     label: impl Into<String>,
     danger: bool,
+    pal: UiPalette,
     msg: PinMessage,
 ) -> Element<'a, PinMessage> {
     button(text(label.into()).size(12))
@@ -840,19 +951,25 @@ fn menu_btn<'a>(
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
             let bg = if hovered {
                 if danger {
-                    Color::from_rgb8(185, 28, 28)
+                    pal.danger_bg
                 } else {
-                    Color::from_rgb8(37, 99, 235)
+                    pal.accent
                 }
             } else {
                 Color::TRANSPARENT
             };
             button::Style {
                 background: Some(Background::Color(bg)),
-                text_color: if danger && !hovered {
-                    Color::from_rgb8(252, 165, 165)
+                text_color: if hovered {
+                    Color::WHITE
+                } else if danger {
+                    if pal.is_light {
+                        Color::from_rgb8(220, 38, 38)
+                    } else {
+                        Color::from_rgb8(252, 165, 165)
+                    }
                 } else {
-                    Color::from_rgb8(241, 245, 249)
+                    pal.text_primary
                 },
                 border: Border {
                     radius: 5.0.into(),

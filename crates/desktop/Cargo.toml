@@ -14,7 +14,7 @@ pxpaste-app = { path = "../app" }
 pxpaste-core = { path = "../core" }
 pxpaste-media = { path = "../media" }
 pxpaste-platform = { path = "../platform" }
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "canvas", "image-without-codecs", "tokio"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "canvas", "image-without-codecs", "tokio"] }
 tray-icon = "0.21"
 global-hotkey = "0.7"
 rfd = "0.15"

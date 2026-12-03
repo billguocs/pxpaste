@@ -657,23 +657,28 @@ impl PlatformBackend for WindowsBackend {
 
         for (idx, m) in raw.iter().enumerate() {
             let info = to_monitor_info(m, idx, ref_scale);
-            let image = match capture_monitor_dxgi(
-                &m.device_name,
+            // Capture via GDI BitBlt first (~8-15ms, instant on static desktops without spinning
+            // up per-monitor D3D11 devices); fall back to DXGI Desktop Duplication only if GDI
+            // fails or returns an all-black frame.
+            let gdi_res = capture_rect_gdi(
+                info.physical_x,
+                info.physical_y,
                 info.physical_width,
                 info.physical_height,
-            ) {
-                Ok(img) => {
-                    debug!(monitor = %info.id, "captured monitor via DXGI Desktop Duplication");
+            );
+            let image = match gdi_res {
+                Ok(img) if !is_image_completely_black(&img.pixels) => {
+                    debug!(monitor = %info.id, "captured monitor via GDI BitBlt");
                     img
                 }
+                Ok(blank_gdi) => {
+                    warn!(monitor = %info.id, "GDI BitBlt returned blank frame, trying DXGI Desktop Duplication");
+                    capture_monitor_dxgi(&m.device_name, info.physical_width, info.physical_height)
+                        .unwrap_or(blank_gdi)
+                }
                 Err(err) => {
-                    warn!(monitor = %info.id, error = %err, "DXGI capture unavailable, falling back to GDI BitBlt");
-                    capture_rect_gdi(
-                        info.physical_x,
-                        info.physical_y,
-                        info.physical_width,
-                        info.physical_height,
-                    )?
+                    warn!(monitor = %info.id, error = %err, "GDI capture failed, trying DXGI Desktop Duplication");
+                    capture_monitor_dxgi(&m.device_name, info.physical_width, info.physical_height)?
                 }
             };
             snapshots.push(MonitorSnapshot {
@@ -753,7 +758,14 @@ impl PlatformBackend for WindowsBackend {
                 return Ok(None);
             }
             let mut rect = RECT::default();
-            if GetWindowRect(hwnd, &mut rect).is_err() {
+            let got_dwm = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut rect as *mut RECT as *mut std::ffi::c_void,
+                size_of::<RECT>() as u32,
+            )
+            .is_ok();
+            if !got_dwm && GetWindowRect(hwnd, &mut rect).is_err() {
                 return Ok(None);
             }
             let width = (rect.right - rect.left).max(0) as u32;
@@ -804,13 +816,14 @@ impl PlatformBackend for WindowsBackend {
             };
 
             let old_obj = SelectObject(mem_dc, hbitmap);
-            // PW_RENDERFULLCONTENT (2) captures DirectComposition / DWM / Chromium windows even when occluded
-            let printed = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(2)).as_bool()
-                || PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(0)).as_bool();
+            // PW_RENDERFULLCONTENT (2) captures DirectComposition / DWM / Chromium windows without
+            // sending legacy WM_PAINT/WM_PRINT messages that make Win32 windows flicker.
+            let printed = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(2)).as_bool();
 
             let pixel_count = (width as usize) * (height as usize);
             let mut rgba = vec![0u8; pixel_count * 4];
             if printed {
+                let _ = GdiFlush();
                 let src = std::slice::from_raw_parts(bits as *const u8, pixel_count * 4);
                 for i in (0..src.len()).step_by(4) {
                     rgba[i] = src[i + 2];
@@ -825,10 +838,10 @@ impl PlatformBackend for WindowsBackend {
             let _ = DeleteDC(mem_dc);
             ReleaseDC(HWND::default(), screen_dc);
 
-            if printed {
+            if printed && !is_image_completely_black(&rgba) {
                 Ok(Some(RgbaImage::new(width, height, rgba)))
             } else {
-                // Fallback to desktop GDI crop at window bounds
+                // Fallback to desktop GDI crop at exact window bounds (avoids transient black DWM frames)
                 capture_rect_gdi(rect.left, rect.top, width, height).map(Some)
             }
         }

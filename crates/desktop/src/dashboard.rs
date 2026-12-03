@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use iced::widget::{
-    button, checkbox, column, container, image as iced_image, row, scrollable, slider, text,
-    text_input, Space,
+    button, checkbox, column, container, image as iced_image, mouse_area, row, scrollable, slider,
+    text, text_input, Space,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 use pxpaste_app::ops::DiagnosticsSnapshot;
@@ -21,6 +21,7 @@ use pxpaste_media::recorder::RecordingSegmentManifest;
 use pxpaste_platform::{PermissionState, TtsVoiceInfo};
 
 use crate::i18n::{is_en, tr};
+use crate::theme_ui::{is_light_mode, palette};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DashboardTab {
@@ -118,6 +119,12 @@ pub enum DashboardMessage {
     AiModelChanged(String),
     AiKeyChanged(String),
     SaveSettings,
+    SetThemeMode(String),
+    QuickToggleTheme,
+    StartDrag,
+    MinimizeWindow,
+    ToggleMaximize,
+    CloseWindow,
     QuitApp,
 }
 
@@ -238,31 +245,85 @@ impl DashboardState {
 
 pub fn view_dashboard(st: &DashboardState) -> Element<'_, DashboardMessage> {
     let lang = &st.settings.language;
+    let light = is_light_mode(&st.settings.theme_mode);
+    let pal = palette(light);
+
+    let active_tab_title = match st.active_tab {
+        DashboardTab::Overview => tr(lang, "概览", "Overview"),
+        DashboardTab::Pins => tr(lang, "贴图与分组", "Pins & Groups"),
+        DashboardTab::History => tr(lang, "截图历史", "Capture History"),
+        DashboardTab::Studio => tr(lang, "OCR 与 AI 工作台", "OCR & AI Studio"),
+        DashboardTab::Tools => tr(lang, "工具与云同步", "Tools & Sync"),
+        DashboardTab::Settings => tr(lang, "设置", "Settings"),
+    };
+
+    // Merged frameless titlebar integrated into the application page (cross-platform Windows & macOS)
+    let drag_region = mouse_area(
+        row![
+            container(text("Px").size(13).color(Color::WHITE))
+                .padding([3, 7])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(pal.accent)),
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            text("PxPaste").size(14).style(txt_primary),
+            text("·").size(13).style(txt_muted),
+            text(active_tab_title).size(12.5).style(txt_secondary),
+            Space::new().width(Length::Fill),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .height(Length::Fill),
+    )
+    .on_press(DashboardMessage::StartDrag)
+    .on_double_click(DashboardMessage::ToggleMaximize);
+
+    let theme_label = if light {
+        tr(lang, "夜间", "Dark")
+    } else {
+        tr(lang, "日间", "Light")
+    };
+    let lang_label = if is_en(lang) { "中文" } else { "EN" };
+
+    let titlebar = container(
+        row![
+            drag_region,
+            titlebar_pill_btn(theme_label, DashboardMessage::QuickToggleTheme),
+            titlebar_pill_btn(lang_label, DashboardMessage::QuickToggleLanguage),
+            Space::new().width(6),
+            win_ctrl_btn("—", false, DashboardMessage::MinimizeWindow),
+            win_ctrl_btn("□", false, DashboardMessage::ToggleMaximize),
+            win_ctrl_btn("✕", true, DashboardMessage::CloseWindow),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .height(Length::Fixed(40.0)),
+    )
+    .padding([0, 10])
+    .width(Length::Fill)
+    .style(move |theme: &Theme| {
+        let p = palette(matches!(theme, Theme::Light));
+        container::Style {
+            background: Some(Background::Color(p.titlebar_bg)),
+            border: Border {
+                color: p.border_subtle,
+                width: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    });
 
     let sidebar = container(
         column![
-            row![
-                container(text("Px").size(16).color(Color::WHITE))
-                    .padding([6, 10])
-                    .style(|_| container::Style {
-                        background: Some(Background::Color(Color::from_rgb8(37, 99, 235))),
-                        border: Border {
-                            radius: 8.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }),
-                column![
-                    text("PxPaste").size(16).color(Color::WHITE),
-                    text("v0.1.0 · Rust + Iced")
-                        .size(11)
-                        .color(Color::from_rgb8(148, 163, 184)),
-                ]
-                .spacing(2),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-            Space::new().height(14),
+            text("v0.1.0 · Rust + Iced").size(11).style(txt_muted),
+            Space::new().height(6),
             nav_btn(
                 tr(lang, "概览", "Overview"),
                 None,
@@ -300,46 +361,36 @@ pub fn view_dashboard(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 DashboardMessage::SelectTab(DashboardTab::Settings),
             ),
             Space::new().height(Length::Fill),
-            row![
-                dash_btn(
-                    if is_en(lang) {
-                        "🌐 中文"
-                    } else {
-                        "🌐 EN"
-                    },
-                    false,
-                    false,
-                    DashboardMessage::QuickToggleLanguage,
-                ),
-                dash_btn(
-                    tr(lang, "退出应用", "Quit App"),
-                    false,
-                    true,
-                    DashboardMessage::QuitApp,
-                ),
-            ]
-            .spacing(6),
+            dash_btn(
+                tr(lang, "退出应用", "Quit App"),
+                false,
+                true,
+                DashboardMessage::QuitApp,
+            ),
             text(tr(
                 lang,
                 "点右上角关闭将退回托盘常驻。",
                 "Closing this window minimizes to tray.",
             ))
             .size(11)
-            .color(Color::from_rgb8(148, 163, 184)),
+            .style(txt_muted),
         ]
         .spacing(6),
     )
-    .width(Length::Fixed(220.0))
+    .width(Length::Fixed(210.0))
     .height(Length::Fill)
     .padding(14)
-    .style(|_| container::Style {
-        background: Some(Background::Color(Color::from_rgb8(18, 21, 30))),
-        border: Border {
-            color: Color::from_rgba8(148, 163, 184, 0.16),
-            width: 1.0,
+    .style(|theme: &Theme| {
+        let p = palette(matches!(theme, Theme::Light));
+        container::Style {
+            background: Some(Background::Color(p.sidebar_bg)),
+            border: Border {
+                color: p.border_subtle,
+                width: 1.0,
+                ..Default::default()
+            },
             ..Default::default()
-        },
-        ..Default::default()
+        }
     });
 
     let body: Element<'_, DashboardMessage> = match st.active_tab {
@@ -357,13 +408,16 @@ pub fn view_dashboard(st: &DashboardState) -> Element<'_, DashboardMessage> {
             container(text(toast.as_str()).size(12.5).color(Color::WHITE))
                 .padding([7, 12])
                 .width(Length::Fill)
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgb8(30, 64, 175))),
-                    border: Border {
-                        radius: 7.0.into(),
+                .style(|theme: &Theme| {
+                    let p = palette(matches!(theme, Theme::Light));
+                    container::Style {
+                        background: Some(Background::Color(p.toast_bg)),
+                        border: Border {
+                            radius: 7.0.into(),
+                            ..Default::default()
+                        },
                         ..Default::default()
-                    },
-                    ..Default::default()
+                    }
                 }),
         );
     }
@@ -377,15 +431,39 @@ pub fn view_dashboard(st: &DashboardState) -> Element<'_, DashboardMessage> {
     .width(Length::Fill)
     .height(Length::Fill)
     .padding(20)
-    .style(|_| container::Style {
-        background: Some(Background::Color(Color::from_rgb8(13, 16, 23))),
-        ..Default::default()
+    .style(|theme: &Theme| {
+        let p = palette(matches!(theme, Theme::Light));
+        container::Style {
+            background: Some(Background::Color(p.window_bg)),
+            ..Default::default()
+        }
     });
 
-    row![sidebar, main_area]
+    container(
+        column![
+            titlebar,
+            row![sidebar, main_area]
+                .width(Length::Fill)
+                .height(Length::Fill),
+        ]
         .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+        .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(|theme: &Theme| {
+        let p = palette(matches!(theme, Theme::Light));
+        container::Style {
+            background: Some(Background::Color(p.window_bg)),
+            border: Border {
+                color: p.border,
+                width: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    })
+    .into()
 }
 
 fn view_overview(st: &DashboardState) -> Element<'_, DashboardMessage> {
@@ -403,14 +481,14 @@ fn view_overview(st: &DashboardState) -> Element<'_, DashboardMessage> {
         column![
             text(tr(lang, "概览与快捷操作", "Overview & Quick Actions"))
                 .size(20)
-                .color(Color::WHITE),
+                .style(txt_primary),
             text(tr(
                 lang,
                 "原生 Rust + Iced 跨屏冻结截图、源像素标注与桌面贴图。",
                 "Native Rust + Iced multi-monitor capture, source-pixel annotation, and desktop pinning.",
             ))
             .size(12.5)
-            .color(Color::from_rgb8(148, 163, 184)),
+            .style(txt_muted),
         ]
         .spacing(4),
         Space::new().width(Length::Fill),
@@ -431,7 +509,7 @@ fn view_overview(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 tr(lang, "当前分组", "Active Group")
             ))
             .size(14)
-            .color(Color::WHITE),
+            .style(txt_primary),
             row![
                 dash_btn(
                     format!("{} ({})", tr(lang, "区域截图", "Capture"), sc.capture),
@@ -518,7 +596,7 @@ fn view_overview(st: &DashboardState) -> Element<'_, DashboardMessage> {
         d.monitors.len()
     ))
     .size(14)
-    .color(Color::WHITE)]
+    .style(txt_primary)]
     .spacing(6);
     for mon in &d.monitors {
         let primary_tag = if mon.is_primary {
@@ -538,7 +616,7 @@ fn view_overview(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 (mon.scale_factor * 100.0).round() as i32
             ))
             .size(12.5)
-            .color(Color::from_rgb8(203, 213, 225)),
+            .style(txt_secondary),
         );
     }
 
@@ -557,7 +635,7 @@ fn view_overview(st: &DashboardState) -> Element<'_, DashboardMessage> {
         d.permissions.accessibility,
     ))
     .size(12.5)
-    .color(Color::from_rgb8(203, 213, 225)),]
+    .style(txt_secondary),]
     .spacing(10)
     .align_y(Alignment::Center);
     if need_perm {
@@ -573,7 +651,7 @@ fn view_overview(st: &DashboardState) -> Element<'_, DashboardMessage> {
         column![
             text(tr(lang, "运行环境与存储", "Runtime & Storage"))
                 .size(14)
-                .color(Color::WHITE),
+                .style(txt_primary),
             runtime_row,
             text(format!(
                 "{}: {} · {}: {}",
@@ -583,7 +661,7 @@ fn view_overview(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 d.orphan_blobs_cleaned
             ))
             .size(11.5)
-            .color(Color::from_rgb8(148, 163, 184)),
+            .style(txt_muted),
         ]
         .spacing(8),
     );
@@ -611,14 +689,14 @@ fn view_pins(st: &DashboardState) -> Element<'_, DashboardMessage> {
         column![
             text(tr(lang, "贴图分组与恢复", "Pin Groups & Recovery"))
                 .size(20)
-                .color(Color::WHITE),
+                .style(txt_primary),
             text(tr(
                 lang,
                 "按分组管理桌面贴图、解锁鼠标穿透或恢复已关闭的贴图。",
                 "Manage desktop pins by group, unlock click-through, or restore closed pins.",
             ))
             .size(12.5)
-            .color(Color::from_rgb8(148, 163, 184)),
+            .style(txt_muted),
         ]
         .spacing(4),
         Space::new().width(Length::Fill),
@@ -677,7 +755,7 @@ fn view_pins(st: &DashboardState) -> Element<'_, DashboardMessage> {
         open_pins.len()
     ))
     .size(14)
-    .color(Color::WHITE)]
+    .style(txt_primary)]
     .spacing(8);
 
     if open_pins.is_empty() {
@@ -688,7 +766,7 @@ fn view_pins(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 "No active pins in this group.",
             ))
             .size(12.5)
-            .color(Color::from_rgb8(148, 163, 184)),
+            .style(txt_muted),
         );
     } else {
         for p in open_pins {
@@ -701,7 +779,7 @@ fn view_pins(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 container(
                     row![
                         column![
-                            text(pin_summary(lang, p)).size(13).color(Color::WHITE),
+                            text(pin_summary(lang, p)).size(13).style(txt_primary),
                             text(format!(
                                 "pos=({}, {}) · zoom={}% · opacity={}%{}",
                                 p.x.round() as i32,
@@ -715,7 +793,7 @@ fn view_pins(st: &DashboardState) -> Element<'_, DashboardMessage> {
                                 }
                             ))
                             .size(11.5)
-                            .color(Color::from_rgb8(148, 163, 184)),
+                            .style(txt_muted),
                         ]
                         .spacing(2),
                         Space::new().width(Length::Fill),
@@ -742,7 +820,7 @@ fn view_pins(st: &DashboardState) -> Element<'_, DashboardMessage> {
                     .align_y(Alignment::Center),
                 )
                 .padding(8)
-                .style(|_| sub_row_style()),
+                .style(sub_row_style),
             );
         }
     }
@@ -753,7 +831,7 @@ fn view_pins(st: &DashboardState) -> Element<'_, DashboardMessage> {
         closed_pins.len()
     ))
     .size(14)
-    .color(Color::WHITE)]
+    .style(txt_primary)]
     .spacing(8);
 
     if closed_pins.is_empty() {
@@ -764,14 +842,14 @@ fn view_pins(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 "No closed pins waiting for recovery.",
             ))
             .size(12.5)
-            .color(Color::from_rgb8(148, 163, 184)),
+            .style(txt_muted),
         );
     } else {
         for p in closed_pins {
             closed_col = closed_col.push(
                 container(
                     row![
-                        text(pin_summary(lang, p)).size(13).color(Color::WHITE),
+                        text(pin_summary(lang, p)).size(13).style(txt_primary),
                         Space::new().width(Length::Fill),
                         dash_btn(
                             tr(lang, "恢复", "Restore"),
@@ -790,7 +868,7 @@ fn view_pins(st: &DashboardState) -> Element<'_, DashboardMessage> {
                     .align_y(Alignment::Center),
                 )
                 .padding(8)
-                .style(|_| sub_row_style()),
+                .style(sub_row_style),
             );
         }
     }
@@ -801,7 +879,7 @@ fn view_pins(st: &DashboardState) -> Element<'_, DashboardMessage> {
             column![
                 text(tr(lang, "贴图分组", "Pin Groups"))
                     .size(14)
-                    .color(Color::WHITE),
+                    .style(txt_primary),
                 grp_row
             ]
             .spacing(8)
@@ -819,14 +897,14 @@ fn view_history(st: &DashboardState) -> Element<'_, DashboardMessage> {
         column![
             text(tr(lang, "截图历史", "Capture History"))
                 .size(20)
-                .color(Color::WHITE),
+                .style(txt_primary),
             text(tr(
                 lang,
                 "SQLite 索引与原子文件存储的不可变截图历史。",
                 "Immutable captures backed by SQLite index and atomic blob storage.",
             ))
             .size(12.5)
-            .color(Color::from_rgb8(148, 163, 184)),
+            .style(txt_muted),
         ]
         .spacing(4),
         Space::new().width(Length::Fill),
@@ -844,7 +922,7 @@ fn view_history(st: &DashboardState) -> Element<'_, DashboardMessage> {
         list = list.push(card(
             text(tr(lang, "暂无截图记录。", "No captures recorded yet."))
                 .size(13)
-                .color(Color::from_rgb8(148, 163, 184)),
+                .style(txt_muted),
         ));
     } else {
         for h in &st.history {
@@ -860,7 +938,7 @@ fn view_history(st: &DashboardState) -> Element<'_, DashboardMessage> {
                         .height(Length::Fixed(72.0))
                         .center_x(Length::Fixed(120.0))
                         .center_y(Length::Fixed(72.0))
-                        .style(|_| sub_row_style())
+                        .style(sub_row_style)
                         .into()
                 };
 
@@ -870,10 +948,10 @@ fn view_history(st: &DashboardState) -> Element<'_, DashboardMessage> {
                     column![
                         text(format!("{}×{} px · {}", h.width, h.height, h.action))
                             .size(13.5)
-                            .color(Color::WHITE),
+                            .style(txt_primary),
                         text(h.created_at.format("%Y-%m-%d %H:%M:%S UTC").to_string())
                             .size(11.5)
-                            .color(Color::from_rgb8(148, 163, 184)),
+                            .style(txt_muted),
                     ]
                     .spacing(4),
                     Space::new().width(Length::Fill),
@@ -916,21 +994,21 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
     let header = column![
         text(tr(lang, "OCR、条码识别与 AI 工作台", "OCR, Barcode & AI Studio"))
             .size(20)
-            .color(Color::WHITE),
+            .style(txt_primary),
         text(tr(
             lang,
             "离线 OCR、13 种二维码/工业条码、TTS 语音导出、AI 结构化转换、编码压缩预览与分页 PDF。",
             "Offline OS OCR, 13-format barcodes, TTS WAV export, AI structured editors, encoding preview, and paginated PDF.",
         ))
         .size(12.5)
-        .color(Color::from_rgb8(148, 163, 184)),
+        .style(txt_muted),
     ]
     .spacing(4);
 
     // Document picker pills (most recent 6 captures)
     let mut doc_row = row![text(tr(lang, "选择截图：", "Document:"))
         .size(12.5)
-        .color(Color::from_rgb8(203, 213, 225))]
+        .style(txt_secondary)]
     .spacing(6)
     .align_y(Alignment::Center);
     for h in st.history.iter().take(6) {
@@ -987,7 +1065,7 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 "Offline OCR & Text-to-Speech"
             ))
             .size(14)
-            .color(Color::WHITE),
+            .style(txt_primary),
             voice_row,
             text_input(
                 tr(
@@ -1017,7 +1095,7 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
             tr(lang, "种码制", "formats")
         ))
         .size(14)
-        .color(Color::WHITE),
+        .style(txt_primary),
         Space::new().width(Length::Fill),
         dash_btn(
             tr(lang, "扫描条码", "Scan Barcodes"),
@@ -1032,7 +1110,7 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
         bc_col = bc_col.push(
             text(tr(lang, "尚未扫描到条码。", "No barcodes scanned yet."))
                 .size(12)
-                .color(Color::from_rgb8(148, 163, 184)),
+                .style(txt_muted),
         );
     } else {
         for b in &st.barcodes {
@@ -1040,7 +1118,7 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 row![
                     text(format!("[{}] {}", b.format, b.text))
                         .size(12.5)
-                        .color(Color::WHITE),
+                        .style(txt_primary),
                     Space::new().width(Length::Fill),
                     dash_btn(
                         tr(lang, "复制", "Copy"),
@@ -1063,7 +1141,7 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 "AI Translation, Table, Document & Formula Workbench"
             ))
             .size(14)
-            .color(Color::WHITE),
+            .style(txt_primary),
             Space::new().width(Length::Fill),
             text(if st.ai_status.is_empty() {
                 tr(lang, "就绪", "Ready")
@@ -1071,7 +1149,7 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 st.ai_status.as_str()
             })
             .size(12)
-            .color(Color::from_rgb8(147, 197, 253)),
+            .style(txt_accent),
         ]
         .align_y(Alignment::Center),
         row![
@@ -1149,7 +1227,7 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
                         conv.word_omml.chars().take(120).collect::<String>()
                     ))
                     .size(11.5)
-                    .color(Color::from_rgb8(203, 213, 225)),
+                    .style(txt_secondary),
                 );
             }
         }
@@ -1164,7 +1242,7 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
                             tbl.cells.len()
                         ))
                         .size(12.5)
-                        .color(Color::from_rgb8(203, 213, 225)),
+                        .style(txt_secondary),
                         Space::new().width(Length::Fill),
                         dash_btn(
                             "CSV",
@@ -1190,7 +1268,7 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
                     row![
                         text(format!("{} ({} nodes)", doc.title, doc.nodes.len()))
                             .size(12.5)
-                            .color(Color::from_rgb8(203, 213, 225)),
+                            .style(txt_secondary),
                         Space::new().width(Length::Fill),
                         dash_btn(
                             "Markdown",
@@ -1228,7 +1306,7 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
                     ai_col = ai_col.push(
                         text(format!("{}  ←  {}", b.translated_text, b.source_text))
                             .size(12)
-                            .color(Color::from_rgb8(203, 213, 225)),
+                            .style(txt_secondary),
                     );
                 }
             }
@@ -1239,7 +1317,7 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
     let mut enc_col = column![
         text(tr(lang, "保存前编码压缩实时预览", "Live Encoding Preview"))
             .size(14)
-            .color(Color::WHITE),
+            .style(txt_primary),
         row![
             dash_btn(
                 "PNG",
@@ -1276,7 +1354,7 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
         row![
             text(format!("Q:{}", st.preview_quality))
                 .size(11.5)
-                .color(Color::from_rgb8(148, 163, 184)),
+                .style(txt_muted),
             slider(
                 30..=100,
                 st.preview_quality,
@@ -1285,7 +1363,7 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
             .width(Length::Fixed(100.0)),
             text(format!("{}%", st.preview_scale))
                 .size(11.5)
-                .color(Color::from_rgb8(148, 163, 184)),
+                .style(txt_muted),
             slider(
                 25..=150,
                 st.preview_scale,
@@ -1306,7 +1384,7 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 .into()),
         )
         .size(12)
-        .color(Color::from_rgb8(148, 163, 184)),
+        .style(txt_muted),
     ]
     .spacing(6);
     if let Some(ref handle) = st.preview_handle {
@@ -1320,7 +1398,7 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
     let pdf_col = column![
         text(tr(lang, "长图分页导出 PDF", "Paginated PDF Export"))
             .size(14)
-            .color(Color::WHITE),
+            .style(txt_primary),
         row![
             dash_btn(
                 "A4",
@@ -1368,7 +1446,7 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 .into()),
         )
         .size(12)
-        .color(Color::from_rgb8(148, 163, 184)),
+        .style(txt_muted),
     ]
     .spacing(8);
 
@@ -1395,14 +1473,14 @@ fn view_tools(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 "Tools, Live Windows, Recording Recovery & Sync"
             ))
             .size(20)
-            .color(Color::WHITE),
+            .style(txt_primary),
             text(tr(
                 lang,
                 "延时截图、悬浮工具栏、实时窗口贴图、历史选区、录屏中断恢复与白名单云同步。",
                 "Delayed capture, Floating Dock, Live Window Pins, Region History, Recording Recovery, and Cloud Sync.",
             ))
             .size(12.5)
-            .color(Color::from_rgb8(148, 163, 184)),
+            .style(txt_muted),
         ]
         .spacing(4),
         Space::new().width(Length::Fill),
@@ -1433,7 +1511,7 @@ fn view_tools(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 "Delayed Capture & Floating Dock"
             ))
             .size(14)
-            .color(Color::WHITE),
+            .style(txt_primary),
             row![
                 dash_btn(
                     tr(lang, "延时截图 (3秒)", "Delayed Capture (3s)"),
@@ -1474,14 +1552,14 @@ fn view_tools(st: &DashboardState) -> Element<'_, DashboardMessage> {
         st.visible_windows.len()
     ))
     .size(14)
-    .color(Color::WHITE)]
+    .style(txt_primary)]
     .spacing(6);
     for w in st.visible_windows.iter().take(8) {
         win_col = win_col.push(
             row![
                 text(format!("{} ({})", w.title, w.process_name))
                     .size(12.5)
-                    .color(Color::from_rgb8(226, 232, 240)),
+                    .style(txt_secondary),
                 Space::new().width(Length::Fill),
                 dash_btn(
                     tr(lang, "实时贴图", "Pin Live"),
@@ -1497,14 +1575,12 @@ fn view_tools(st: &DashboardState) -> Element<'_, DashboardMessage> {
     // Region history + Recoverable recordings
     let mut reg_col = column![text(tr(lang, "历史选区记录", "Selection Region History"))
         .size(14)
-        .color(Color::WHITE)]
+        .style(txt_primary)]
     .spacing(6);
     for r in st.region_history.iter().take(6) {
         reg_col = reg_col.push(
             row![
-                text(r.label.as_str())
-                    .size(12)
-                    .color(Color::from_rgb8(203, 213, 225)),
+                text(r.label.as_str()).size(12).style(txt_secondary),
                 Space::new().width(Length::Fill),
                 dash_btn(
                     tr(lang, "录屏", "Record"),
@@ -1519,13 +1595,13 @@ fn view_tools(st: &DashboardState) -> Element<'_, DashboardMessage> {
 
     let mut rec_col = column![text(tr(lang, "可恢复录屏列表", "Recoverable Recordings"))
         .size(14)
-        .color(Color::WHITE)]
+        .style(txt_primary)]
     .spacing(6);
     if st.recoverable_recs.is_empty() {
         rec_col = rec_col.push(
             text(tr(lang, "暂无录屏分段。", "No saved recordings found."))
                 .size(12)
-                .color(Color::from_rgb8(148, 163, 184)),
+                .style(txt_muted),
         );
     } else {
         for m in &st.recoverable_recs {
@@ -1539,7 +1615,7 @@ fn view_tools(st: &DashboardState) -> Element<'_, DashboardMessage> {
                         m.frame_files.len()
                     ))
                     .size(12)
-                    .color(Color::from_rgb8(203, 213, 225)),
+                    .style(txt_secondary),
                     Space::new().width(Length::Fill),
                     dash_btn(
                         tr(lang, "打开剪辑", "Open Trim"),
@@ -1556,7 +1632,7 @@ fn view_tools(st: &DashboardState) -> Element<'_, DashboardMessage> {
     // Script actions card (if any configured)
     let mut script_col = column![text(tr(lang, "自定义脚本动作", "Script Actions"))
         .size(14)
-        .color(Color::WHITE)]
+        .style(txt_primary)]
     .spacing(6);
     if st.settings.script_actions.is_empty() {
         script_col = script_col.push(
@@ -1566,7 +1642,7 @@ fn view_tools(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 "Configure script_actions in settings JSON to run commands with {file} and {text}.",
             ))
             .size(12)
-            .color(Color::from_rgb8(148, 163, 184)),
+            .style(txt_muted),
         );
     } else {
         for act in &st.settings.script_actions {
@@ -1574,7 +1650,7 @@ fn view_tools(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 row![
                     text(format!("{} ({})", act.name, act.command))
                         .size(12.5)
-                        .color(Color::WHITE),
+                        .style(txt_primary),
                     Space::new().width(Length::Fill),
                     dash_btn(
                         tr(lang, "运行", "Run"),
@@ -1596,7 +1672,7 @@ fn view_tools(st: &DashboardState) -> Element<'_, DashboardMessage> {
             "Cloud Config Sync Whitelist & Merge"
         ))
         .size(14)
-        .color(Color::WHITE),
+        .style(txt_primary),
         row![
             text_input("account_id", &st.sync_account)
                 .on_input(DashboardMessage::SyncAccountChanged)
@@ -1643,7 +1719,7 @@ fn view_tools(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 st.sync_local_json.len()
             ))
             .size(11.5)
-            .color(Color::from_rgb8(147, 197, 253)),
+            .style(txt_accent),
         );
     }
     if let Some(ref res) = st.sync_merge {
@@ -1657,7 +1733,7 @@ fn view_tools(st: &DashboardState) -> Element<'_, DashboardMessage> {
                     res.conflicts.len()
                 ))
                 .size(12)
-                .color(Color::from_rgb8(203, 213, 225)),
+                .style(txt_secondary),
                 Space::new().width(Length::Fill),
                 dash_btn(
                     tr(lang, "应用合并结果", "Apply Merged"),
@@ -1690,23 +1766,27 @@ fn view_settings(st: &DashboardState) -> Element<'_, DashboardMessage> {
         column![
         text(tr(lang, "偏好设置与全局快捷键", "Settings & Global Shortcuts"))
             .size(20)
-            .color(Color::WHITE),
+            .style(txt_primary),
         text(tr(
             lang,
             "设置保存后立即生效并持久写入本地数据库，热键冲突时自动保留有效绑定。",
             "Settings apply immediately and persist locally; invalid hotkeys report errors safely.",
         ))
         .size(12.5)
-        .color(Color::from_rgb8(148, 163, 184)),
+        .style(txt_muted),
     ]
         .spacing(4);
 
+    let is_light = is_light_mode(&st.settings.theme_mode);
     let lang_card = card(
         column![
-            text(tr(lang, "界面语言", "Interface Language"))
+            text(tr(lang, "界面语言与外观主题", "Language & Appearance"))
                 .size(14)
-                .color(Color::WHITE),
+                .style(txt_primary),
             row![
+                text(tr(lang, "语言：", "Language:"))
+                    .size(12.5)
+                    .style(txt_secondary),
                 dash_btn(
                     "简体中文 (zh-CN)",
                     !is_en(lang),
@@ -1720,16 +1800,36 @@ fn view_settings(st: &DashboardState) -> Element<'_, DashboardMessage> {
                     DashboardMessage::SetLanguage("en-US".into()),
                 ),
             ]
-            .spacing(8),
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
+                text(tr(lang, "主题：", "Theme:"))
+                    .size(12.5)
+                    .style(txt_secondary),
+                dash_btn(
+                    tr(lang, "日间模式 (Light)", "Light Mode"),
+                    is_light,
+                    false,
+                    DashboardMessage::SetThemeMode("light".into()),
+                ),
+                dash_btn(
+                    tr(lang, "夜间模式 (Dark)", "Dark Mode"),
+                    !is_light,
+                    false,
+                    DashboardMessage::SetThemeMode("dark".into()),
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
         ]
-        .spacing(8),
+        .spacing(10),
     );
 
     let hotkeys_card = card(
         column![
             text(tr(lang, "全局快捷键", "Global Hotkeys"))
                 .size(14)
-                .color(Color::WHITE),
+                .style(txt_primary),
             labeled_input(
                 tr(lang, "区域截图", "Capture Region"),
                 &sc.capture,
@@ -1763,11 +1863,11 @@ fn view_settings(st: &DashboardState) -> Element<'_, DashboardMessage> {
         column![
             text(tr(lang, "导出与贴图偏好", "Export & Pin Preferences"))
                 .size(14)
-                .color(Color::WHITE),
+                .style(txt_primary),
             row![
                 text(tr(lang, "默认格式：", "Default Format:"))
                     .size(12.5)
-                    .color(Color::from_rgb8(203, 213, 225)),
+                    .style(txt_secondary),
                 dash_btn(
                     "PNG",
                     st.settings.default_export_format == ExportFormat::Png,
@@ -1803,7 +1903,7 @@ fn view_settings(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 ))
                 .size(12.5)
                 .width(Length::Fixed(180.0))
-                .color(Color::from_rgb8(203, 213, 225)),
+                .style(txt_secondary),
                 slider(
                     40..=100,
                     st.settings.jpeg_quality,
@@ -1820,7 +1920,7 @@ fn view_settings(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 ))
                 .size(12.5)
                 .width(Length::Fixed(180.0))
-                .color(Color::from_rgb8(203, 213, 225)),
+                .style(txt_secondary),
                 slider(
                     30..=100,
                     (st.settings.default_pin_opacity * 100.0).round() as u8,
@@ -1870,7 +1970,7 @@ fn view_settings(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 "Online AI Provider (Optional)"
             ))
             .size(14)
-            .color(Color::WHITE),
+            .style(txt_primary),
             row![
                 dash_btn(
                     tr(lang, "本地离线模式", "Offline Local"),
@@ -1954,6 +2054,95 @@ fn pin_summary(lang: &str, p: &PinItem) -> String {
     }
 }
 
+fn txt_primary(theme: &Theme) -> text::Style {
+    text::Style {
+        color: Some(palette(matches!(theme, Theme::Light)).text_primary),
+    }
+}
+
+fn txt_secondary(theme: &Theme) -> text::Style {
+    text::Style {
+        color: Some(palette(matches!(theme, Theme::Light)).text_secondary),
+    }
+}
+
+fn txt_muted(theme: &Theme) -> text::Style {
+    text::Style {
+        color: Some(palette(matches!(theme, Theme::Light)).text_muted),
+    }
+}
+
+fn txt_accent(theme: &Theme) -> text::Style {
+    text::Style {
+        color: Some(palette(matches!(theme, Theme::Light)).accent_text),
+    }
+}
+
+fn titlebar_pill_btn<'a>(
+    label: impl Into<String>,
+    msg: DashboardMessage,
+) -> Element<'a, DashboardMessage> {
+    button(text(label.into()).size(11.5))
+        .padding([4, 9])
+        .on_press(msg)
+        .style(|theme: &Theme, status| {
+            let p = palette(matches!(theme, Theme::Light));
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(if hovered {
+                    p.btn_hover
+                } else {
+                    p.btn_bg
+                })),
+                text_color: p.btn_text,
+                border: Border {
+                    color: p.border_subtle,
+                    width: 1.0,
+                    radius: 5.0.into(),
+                },
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
+fn win_ctrl_btn<'a>(
+    symbol: &'a str,
+    is_close: bool,
+    msg: DashboardMessage,
+) -> Element<'a, DashboardMessage> {
+    button(text(symbol).size(12.5))
+        .padding([4, 10])
+        .on_press(msg)
+        .style(move |theme: &Theme, status| {
+            let p = palette(matches!(theme, Theme::Light));
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let bg = if hovered {
+                if is_close {
+                    p.window_close_hover
+                } else {
+                    p.window_ctrl_hover
+                }
+            } else {
+                Color::TRANSPARENT
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: if hovered && is_close {
+                    Color::WHITE
+                } else {
+                    p.text_primary
+                },
+                border: Border {
+                    radius: 5.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
 fn labeled_input<'a>(
     label: &'a str,
     val: &'a str,
@@ -1963,7 +2152,7 @@ fn labeled_input<'a>(
         text(label)
             .size(12.5)
             .width(Length::Fixed(180.0))
-            .color(Color::from_rgb8(203, 213, 225)),
+            .style(txt_secondary),
         text_input("", val)
             .on_input(on_change)
             .padding([5, 8])
@@ -1978,23 +2167,24 @@ fn labeled_input<'a>(
 fn stat_box<'a>(label: &'a str, val: String) -> Element<'a, DashboardMessage> {
     container(
         column![
-            text(label)
-                .size(11.5)
-                .color(Color::from_rgb8(148, 163, 184)),
-            text(val).size(20).color(Color::WHITE),
+            text(label).size(11.5).style(txt_muted),
+            text(val).size(20).style(txt_primary),
         ]
         .spacing(4),
     )
     .width(Length::Fill)
     .padding(12)
-    .style(|_| container::Style {
-        background: Some(Background::Color(Color::from_rgb8(21, 25, 34))),
-        border: Border {
-            color: Color::from_rgba8(148, 163, 184, 0.2),
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..Default::default()
+    .style(|theme: &Theme| {
+        let p = palette(matches!(theme, Theme::Light));
+        container::Style {
+            background: Some(Background::Color(p.card_bg)),
+            border: Border {
+                color: p.border,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        }
     })
     .into()
 }
@@ -2003,23 +2193,27 @@ fn card<'a>(inner: impl Into<Element<'a, DashboardMessage>>) -> Element<'a, Dash
     container(inner)
         .width(Length::Fill)
         .padding(14)
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb8(21, 25, 34))),
-            border: Border {
-                color: Color::from_rgba8(148, 163, 184, 0.2),
-                width: 1.0,
-                radius: 10.0.into(),
-            },
-            ..Default::default()
+        .style(|theme: &Theme| {
+            let p = palette(matches!(theme, Theme::Light));
+            container::Style {
+                background: Some(Background::Color(p.card_bg)),
+                border: Border {
+                    color: p.border,
+                    width: 1.0,
+                    radius: 10.0.into(),
+                },
+                ..Default::default()
+            }
         })
         .into()
 }
 
-fn sub_row_style() -> container::Style {
+fn sub_row_style(theme: &Theme) -> container::Style {
+    let p = palette(matches!(theme, Theme::Light));
     container::Style {
-        background: Some(Background::Color(Color::from_rgb8(15, 19, 28))),
+        background: Some(Background::Color(p.surface_alt)),
         border: Border {
-            color: Color::from_rgba8(148, 163, 184, 0.16),
+            color: p.border_subtle,
             width: 1.0,
             radius: 6.0.into(),
         },
@@ -2038,25 +2232,31 @@ fn nav_btn<'a>(
         r = r.push(Space::new().width(Length::Fill)).push(
             text(count.to_string())
                 .size(11.5)
-                .color(Color::from_rgb8(147, 197, 253)),
+                .style(move |theme: &Theme| {
+                    let p = palette(matches!(theme, Theme::Light));
+                    text::Style {
+                        color: Some(if active { Color::WHITE } else { p.accent_text }),
+                    }
+                }),
         );
     }
     button(r)
         .width(Length::Fill)
         .padding([8, 10])
         .on_press(msg)
-        .style(move |_theme: &Theme, status| {
+        .style(move |theme: &Theme, status| {
+            let p = palette(matches!(theme, Theme::Light));
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
             let bg = if active {
-                Color::from_rgb8(37, 99, 235)
+                p.accent
             } else if hovered {
-                Color::from_rgba8(51, 65, 85, 0.7)
+                p.window_ctrl_hover
             } else {
                 Color::TRANSPARENT
             };
             button::Style {
                 background: Some(Background::Color(bg)),
-                text_color: Color::from_rgb8(248, 250, 252),
+                text_color: if active { Color::WHITE } else { p.text_primary },
                 border: Border {
                     radius: 7.0.into(),
                     ..Default::default()
@@ -2076,30 +2276,35 @@ fn dash_btn<'a>(
     button(text(label.into()).size(12))
         .padding([6, 11])
         .on_press(msg)
-        .style(move |_theme: &Theme, status| {
+        .style(move |theme: &Theme, status| {
+            let p = palette(matches!(theme, Theme::Light));
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
             let bg = if primary {
                 if hovered {
                     Color::from_rgb8(59, 130, 246)
                 } else {
-                    Color::from_rgb8(37, 99, 235)
+                    p.accent
                 }
             } else if danger {
                 if hovered {
-                    Color::from_rgb8(220, 38, 38)
+                    p.danger_hover
                 } else {
-                    Color::from_rgb8(153, 27, 27)
+                    p.danger_bg
                 }
             } else if hovered {
-                Color::from_rgb8(51, 65, 85)
+                p.btn_hover
             } else {
-                Color::from_rgb8(30, 41, 59)
+                p.btn_bg
             };
             button::Style {
                 background: Some(Background::Color(bg)),
-                text_color: Color::from_rgb8(248, 250, 252),
+                text_color: if primary || danger {
+                    Color::WHITE
+                } else {
+                    p.btn_text
+                },
                 border: Border {
-                    color: Color::from_rgba8(148, 163, 184, 0.24),
+                    color: p.border,
                     width: 1.0,
                     radius: 6.0.into(),
                 },

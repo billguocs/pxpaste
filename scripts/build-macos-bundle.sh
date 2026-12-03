@@ -5,12 +5,13 @@ set -euo pipefail
 # Preserves bundle identifier dev.pxpaste.desktop, macOS 13.0 minimum version, and entitlements.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="0.1.0"
+cd "${ROOT_DIR}"
+VERSION="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "pxpaste"))')"
 TARGET="${1:-$(rustc -vV | awk '/host:/ {print $2}')}"
 SIGN_IDENTITY="${APPLE_SIGNING_IDENTITY:--}"
 
 echo "[1/4] Building Rust release binary for ${TARGET}..."
-cargo build --release -p pxpaste --target "${TARGET}"
+cargo build --locked --release -p pxpaste --target "${TARGET}"
 
 BIN_PATH="${ROOT_DIR}/target/${TARGET}/release/pxpaste"
 BUNDLE_DIR="${ROOT_DIR}/target/${TARGET}/release/bundle/macos"

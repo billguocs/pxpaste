@@ -6,6 +6,7 @@ use pxpaste_app::ops::RecordingSummary;
 use pxpaste_core::document::RgbaImage;
 
 use crate::i18n::tr;
+use crate::theme_ui::palette;
 
 #[derive(Debug, Clone)]
 pub enum RecorderMessage {
@@ -91,8 +92,12 @@ pub fn view_recorder(state: &RecorderViewState) -> Element<'_, RecorderMessage> 
         column![
             text(tr(lang, "录屏回放与首尾剪辑", "Recording Playback & Trim"))
                 .size(16)
-                .color(Color::WHITE),
-            text(meta).size(12).color(Color::from_rgb8(148, 163, 184)),
+                .style(|theme: &Theme| text::Style {
+                    color: Some(palette(matches!(theme, Theme::Light)).text_primary),
+                }),
+            text(meta).size(12).style(|theme: &Theme| text::Style {
+                color: Some(palette(matches!(theme, Theme::Light)).text_muted),
+            }),
         ]
         .spacing(2),
         Space::new().width(Length::Fill),
@@ -110,7 +115,9 @@ pub fn view_recorder(state: &RecorderViewState) -> Element<'_, RecorderMessage> 
             .into()
     } else {
         text(tr(lang, "正在加载帧...", "Loading frame..."))
-            .color(Color::from_rgb8(148, 163, 184))
+            .style(|theme: &Theme| text::Style {
+                color: Some(palette(matches!(theme, Theme::Light)).text_muted),
+            })
             .into()
     };
 
@@ -120,14 +127,17 @@ pub fn view_recorder(state: &RecorderViewState) -> Element<'_, RecorderMessage> 
         .center_x(Length::Fill)
         .center_y(Length::Fill)
         .padding(8)
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb8(8, 10, 15))),
-            border: Border {
-                color: Color::from_rgba8(148, 163, 184, 0.25),
-                width: 1.0,
-                radius: 10.0.into(),
-            },
-            ..Default::default()
+        .style(|theme: &Theme| {
+            let p = palette(matches!(theme, Theme::Light));
+            container::Style {
+                background: Some(Background::Color(p.surface_alt)),
+                border: Border {
+                    color: p.border,
+                    width: 1.0,
+                    radius: 10.0.into(),
+                },
+                ..Default::default()
+            }
         });
 
     let scrub_max = max_idx.max(1) as u32;
@@ -153,7 +163,9 @@ pub fn view_recorder(state: &RecorderViewState) -> Element<'_, RecorderMessage> 
                     state.summary.frame_count
                 ))
                 .size(12)
-                .color(Color::from_rgb8(226, 232, 240)),
+                .style(|theme: &Theme| text::Style {
+                    color: Some(palette(matches!(theme, Theme::Light)).text_secondary),
+                }),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
@@ -165,7 +177,9 @@ pub fn view_recorder(state: &RecorderViewState) -> Element<'_, RecorderMessage> 
                         state.in_idx
                     ))
                     .size(12)
-                    .color(Color::from_rgb8(148, 163, 184)),
+                    .style(|theme: &Theme| text::Style {
+                        color: Some(palette(matches!(theme, Theme::Light)).text_muted),
+                    }),
                     slider(0..=scrub_max, state.in_idx as u32, |v| {
                         RecorderMessage::TrimInChanged(v as usize)
                     }),
@@ -179,7 +193,9 @@ pub fn view_recorder(state: &RecorderViewState) -> Element<'_, RecorderMessage> 
                         state.out_idx
                     ))
                     .size(12)
-                    .color(Color::from_rgb8(148, 163, 184)),
+                    .style(|theme: &Theme| text::Style {
+                        color: Some(palette(matches!(theme, Theme::Light)).text_muted),
+                    }),
                     slider(0..=scrub_max, state.out_idx as u32, |v| {
                         RecorderMessage::TrimOutChanged(v as usize)
                     }),
@@ -192,20 +208,25 @@ pub fn view_recorder(state: &RecorderViewState) -> Element<'_, RecorderMessage> 
         .spacing(10),
     )
     .padding(12)
-    .style(|_| container::Style {
-        background: Some(Background::Color(Color::from_rgb8(21, 25, 34))),
-        border: Border {
-            color: Color::from_rgba8(148, 163, 184, 0.25),
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..Default::default()
+    .style(|theme: &Theme| {
+        let p = palette(matches!(theme, Theme::Light));
+        container::Style {
+            background: Some(Background::Color(p.card_bg)),
+            border: Border {
+                color: p.border,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        }
     });
 
     let footer = row![
         text(state.export_status.as_str())
             .size(12)
-            .color(Color::from_rgb8(148, 163, 184)),
+            .style(|theme: &Theme| text::Style {
+                color: Some(palette(matches!(theme, Theme::Light)).text_muted),
+            }),
         Space::new().width(Length::Fill),
         rec_btn(
             tr(lang, "导出 GIF", "Export GIF"),
@@ -230,9 +251,12 @@ pub fn view_recorder(state: &RecorderViewState) -> Element<'_, RecorderMessage> 
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(16)
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb8(15, 17, 23))),
-            ..Default::default()
+        .style(|theme: &Theme| {
+            let p = palette(matches!(theme, Theme::Light));
+            container::Style {
+                background: Some(Background::Color(p.window_bg)),
+                ..Default::default()
+            }
         })
         .into()
 }
@@ -245,24 +269,25 @@ fn rec_btn<'a>(
     button(text(label).size(12.5))
         .padding([6, 12])
         .on_press(msg)
-        .style(move |_theme: &Theme, status| {
+        .style(move |theme: &Theme, status| {
+            let p = palette(matches!(theme, Theme::Light));
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
             let bg = if primary {
                 if hovered {
                     Color::from_rgb8(59, 130, 246)
                 } else {
-                    Color::from_rgb8(37, 99, 235)
+                    p.accent
                 }
             } else if hovered {
-                Color::from_rgb8(51, 65, 85)
+                p.btn_hover
             } else {
-                Color::from_rgb8(30, 41, 59)
+                p.btn_bg
             };
             button::Style {
                 background: Some(Background::Color(bg)),
-                text_color: Color::from_rgb8(248, 250, 252),
+                text_color: if primary { Color::WHITE } else { p.btn_text },
                 border: Border {
-                    color: Color::from_rgba8(148, 163, 184, 0.25),
+                    color: p.border,
                     width: 1.0,
                     radius: 6.0.into(),
                 },

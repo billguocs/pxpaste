@@ -7,6 +7,7 @@ use pxpaste_core::document::RgbaImage;
 use pxpaste_media::stitch::StitchUpdate;
 
 use crate::i18n::tr;
+use crate::theme_ui::palette;
 
 #[derive(Debug, Clone)]
 pub enum LongshotMessage {
@@ -90,10 +91,14 @@ pub fn view_longshot(state: &LongshotViewState) -> Element<'_, LongshotMessage> 
         column![
             text(tr(lang, "长截图拼接器", "Long Screenshot Stitcher"))
                 .size(15)
-                .color(Color::WHITE),
+                .style(|theme: &Theme| text::Style {
+                    color: Some(palette(matches!(theme, Theme::Light)).text_primary),
+                }),
             text(state.status_text.as_str())
                 .size(11.5)
-                .color(Color::from_rgb8(148, 163, 184)),
+                .style(|theme: &Theme| text::Style {
+                    color: Some(palette(matches!(theme, Theme::Light)).text_muted),
+                }),
         ]
         .spacing(2),
         Space::new().width(Length::Fill),
@@ -117,7 +122,9 @@ pub fn view_longshot(state: &LongshotViewState) -> Element<'_, LongshotMessage> 
                 "Scroll target window then press Space or Auto-Scroll",
             ))
             .size(13)
-            .color(Color::from_rgb8(148, 163, 184))
+            .style(|theme: &Theme| text::Style {
+                color: Some(palette(matches!(theme, Theme::Light)).text_muted),
+            })
             .into()
         };
 
@@ -129,14 +136,17 @@ pub fn view_longshot(state: &LongshotViewState) -> Element<'_, LongshotMessage> 
     .width(Length::Fill)
     .height(Length::Fill)
     .padding(8)
-    .style(|_| container::Style {
-        background: Some(Background::Color(Color::from_rgb8(9, 11, 16))),
-        border: Border {
-            color: Color::from_rgba8(148, 163, 184, 0.25),
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..Default::default()
+    .style(|theme: &Theme| {
+        let p = palette(matches!(theme, Theme::Light));
+        container::Style {
+            background: Some(Background::Color(p.surface_alt)),
+            border: Border {
+                color: p.border,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        }
     });
 
     let actions = row![
@@ -195,9 +205,12 @@ pub fn view_longshot(state: &LongshotViewState) -> Element<'_, LongshotMessage> 
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(12)
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb8(15, 17, 23))),
-            ..Default::default()
+        .style(|theme: &Theme| {
+            let p = palette(matches!(theme, Theme::Light));
+            container::Style {
+                background: Some(Background::Color(p.window_bg)),
+                ..Default::default()
+            }
         })
         .into()
 }
@@ -211,30 +224,35 @@ fn ls_btn<'a>(
     button(text(label).size(12))
         .padding([5, 9])
         .on_press(msg)
-        .style(move |_theme: &Theme, status| {
+        .style(move |theme: &Theme, status| {
+            let p = palette(matches!(theme, Theme::Light));
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
             let bg = if primary {
                 if hovered {
                     Color::from_rgb8(59, 130, 246)
                 } else {
-                    Color::from_rgb8(37, 99, 235)
+                    p.accent
                 }
             } else if danger {
                 if hovered {
-                    Color::from_rgb8(220, 38, 38)
+                    p.danger_hover
                 } else {
-                    Color::from_rgb8(153, 27, 27)
+                    p.danger_bg
                 }
             } else if hovered {
-                Color::from_rgb8(51, 65, 85)
+                p.btn_hover
             } else {
-                Color::from_rgb8(30, 41, 59)
+                p.btn_bg
             };
             button::Style {
                 background: Some(Background::Color(bg)),
-                text_color: Color::from_rgb8(248, 250, 252),
+                text_color: if primary || danger {
+                    Color::WHITE
+                } else {
+                    p.btn_text
+                },
                 border: Border {
-                    color: Color::from_rgba8(148, 163, 184, 0.25),
+                    color: p.border,
                     width: 1.0,
                     radius: 6.0.into(),
                 },

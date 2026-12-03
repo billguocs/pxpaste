@@ -25,9 +25,17 @@ cargo test --workspace
 cargo run -p pxpaste
 cargo run --release -p pxpaste -- --dashboard
 
-# Build Windows x64 Release binary & current-user NSIS installer
+# Windows Packaging Options (all pure Rust, zero Tauri dependencies):
+# 1) Portable ZIP (single-file green edition; add -SelfSign for local Authenticode signing)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-portable.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-portable.ps1 -SelfSign
+
+# 2) Native Windows MSI installer via WiX Toolset v4/v5 (per-user, enterprise-AV friendly)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-msi.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-msi.ps1 -SelfSign
+
+# 3) Official standalone NSIS 3.x installer (optional)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-nsis.ps1
-# (Optional local self-signed build)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-nsis.ps1 -SelfSign
 
 # Headless CLI examples
@@ -40,3 +48,29 @@ On macOS (Intel or Apple Silicon):
 ```bash
 ./scripts/build-macos-bundle.sh
 ```
+
+## GitHub Actions Releases
+
+`CI` runs on pushes to `main`, pull requests, and manual dispatch. It checks formatting,
+Clippy, and workspace tests, then uploads release packages as Actions artifacts:
+
+- `release-windows-x64`: portable ZIP, WiX MSI, NSIS installer, and SHA-256 files.
+- `release-aarch64-apple-darwin`: Apple Silicon DMG and SHA-256 file.
+- `release-x86_64-apple-darwin`: Intel DMG and SHA-256 file.
+
+To publish, update `[workspace.package].version` in `Cargo.toml`, update `Cargo.lock`,
+and commit all source, packaging scripts, installer definitions, and workflow files.
+Push a matching version tag, for example:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+`Release` verifies the tag against the workspace version, runs the same CI builds,
+verifies all five packages' checksums, then publishes the assets to GitHub Releases.
+It uses the built-in `GITHUB_TOKEN`; no personal access token is needed. To retry,
+rerun the workflow or manually run `Release` with the existing tag selected as its ref.
+All package versions are read from Cargo metadata. Windows packages are unsigned;
+macOS bundles use ad-hoc signing unless `APPLE_SIGNING_IDENTITY` is configured when
+building locally. The workflows do not perform Apple notarization.

@@ -1,0 +1,90 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="PxPaste"
+    Manufacturer="PxPaste Contributors"
+    Version="$(var.AppVersion)"
+    UpgradeCode="9B4E7C12-3D58-4A91-9E2A-7C8F1D3A6B40"
+    Scope="perUser"
+    InstallerVersion="500"
+    Compressed="yes">
+
+    <SummaryInformation Description="PxPaste Native Screenshot, Annotation, OCR &amp; Pin Utility" />
+    <MajorUpgrade
+      AllowSameVersionUpgrades="yes"
+      DowngradeErrorMessage="A newer version of PxPaste is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="PxPasteIcon.ico" SourceFile="$(var.IconSource)" />
+    <Property Id="ARPPRODUCTICON" Value="PxPasteIcon.ico" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/billguocs/pxpaste" />
+    <Property Id="ARPNOREPAIR" Value="yes" Secure="yes" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsLocalFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="PxPaste" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="PxPaste" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="PxPasteExeComponent" Guid="D81A3F94-6E22-4B70-A5B1-3C4E9F8012A7">
+        <File Id="PxPasteExe" Source="$(var.ExeSource)" Name="pxpaste.exe" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\PxPaste\Install"
+          Name="InstallDir"
+          Type="string"
+          Value="[INSTALLFOLDER]"
+          KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="ShortcutComponents">
+      <Component Id="StartMenuShortcutComponent" Directory="ApplicationProgramsFolder" Guid="4F2B91C0-8E73-4F25-93D0-A1E7B42C6819">
+        <Shortcut
+          Id="StartMenuPxPaste"
+          Name="PxPaste"
+          Description="PxPaste Native Screenshot &amp; Pin Utility"
+          Target="[INSTALLFOLDER]pxpaste.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="PxPasteIcon.ico" />
+        <RemoveFolder Id="RemoveApplicationProgramsFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\PxPaste\Install"
+          Name="StartMenuShortcut"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+
+      <Component Id="DesktopShortcutComponent" Directory="DesktopFolder" Guid="7E5C2A18-1D90-4C6A-B842-F309A6D14E55">
+        <Shortcut
+          Id="DesktopPxPaste"
+          Name="PxPaste"
+          Description="PxPaste Native Screenshot &amp; Pin Utility"
+          Target="[INSTALLFOLDER]pxpaste.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="PxPasteIcon.ico" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\PxPaste\Install"
+          Name="DesktopShortcut"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="PxPaste" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentGroupRef Id="ShortcutComponents" />
+    </Feature>
+  </Package>
+</Wix>

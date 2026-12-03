@@ -9,6 +9,7 @@ mod overlay;
 mod overlay_draw;
 mod pins;
 mod recorder;
+mod theme_ui;
 mod tray;
 
 use std::collections::{HashMap, HashSet};
@@ -16,13 +17,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use iced::event;
 use iced::futures::channel::mpsc;
 use iced::futures::StreamExt;
 use iced::keyboard;
+use iced::mouse;
 use iced::time;
 use iced::widget::{container, image as iced_image, operation, Space};
 use iced::window;
-use iced::{Element, Length, Point, Rectangle, Size, Subscription, Task, Theme};
+use iced::{Element, Event, Length, Point, Rectangle, Size, Subscription, Task, Theme};
 use pxpaste_app::capture::{
     cancel_capture_session, capture_desktop_bundle, commit_capture_operation,
     install_capture_bundle_if_current, record_capture_window_ready, run_headless_cli_if_requested,
@@ -36,7 +39,7 @@ use pxpaste_core::compositor::composite_document;
 use pxpaste_core::document::RgbaImage;
 use pxpaste_core::geometry::{LogicalRect, PhysicalRect, PointF64};
 use pxpaste_core::pin::{PinContent, PinItem};
-use pxpaste_core::settings::{normalize_language, ExportFormat};
+use pxpaste_core::settings::{normalize_language, normalize_theme_mode, ExportFormat};
 use pxpaste_core::sync::{
     apply_sync_envelope, extract_sync_envelope, merge_sync_envelopes, CloudSyncEnvelope,
 };
@@ -64,6 +67,7 @@ use crate::overlay::{
 use crate::overlay_draw::{hit_test_handle, HandleId};
 use crate::pins::{view_pin, PinMessage, PinTool, PinViewState};
 use crate::recorder::{view_recorder, RecorderMessage, RecorderViewState};
+use crate::theme_ui::{iced_theme_for_mode, is_light_mode};
 use crate::tray::{take_signal_receiver, NativeSignal, NativeTray};
 
 #[derive(Debug, Clone)]
@@ -152,12 +156,15 @@ enum Message {
     // Pin windows
     PinWindowOpened(window::Id, String),
     Pin(window::Id, PinMessage),
+    PinHoverChanged(window::Id, bool),
+    CloseHoveredPin,
     PinOcrFinished(window::Id, Result<OcrResult, String>),
     PinSavePathPicked(window::Id, bool, Option<PathBuf>),
     PinFromClipboard,
     RestoreLastClosedPin,
     ToggleGroupVisibility,
     LivePinTick,
+    LivePinFramesReady(Vec<(window::Id, Result<Option<RgbaImage>, String>)>),
 
     // Dock
     ToggleDock,
@@ -195,6 +202,7 @@ enum Message {
         modifiers: keyboard::Modifiers,
     },
     ToggleLanguage,
+    ToggleTheme,
     Quit,
 }
 
@@ -210,6 +218,8 @@ struct DesktopApp {
     recorder_window_id: Option<window::Id>,
     /// Separate mapping from persisted pin ID to active Iced `window::Id`.
     pin_windows: HashMap<String, window::Id>,
+    hovered_pin_window: Option<window::Id>,
+    live_pin_in_flight: bool,
     committing: bool,
 }
 
@@ -257,6 +267,8 @@ impl DesktopApp {
             longshot_window_id: None,
             recorder_window_id: None,
             pin_windows: HashMap::new(),
+            hovered_pin_window: None,
+            live_pin_in_flight: false,
             committing: false,
         };
 
@@ -301,7 +313,8 @@ impl DesktopApp {
     }
 
     fn theme(&self, _window_id: window::Id) -> Theme {
-        Theme::Dark
+        let mode = self.state.settings.read().theme_mode.clone();
+        iced_theme_for_mode(&mode)
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -315,6 +328,19 @@ impl DesktopApp {
                 _ => None,
             }),
         ];
+
+        // Track pointer hover enter/leave on Pin windows so pressing Esc immediately closes the hovered Pin.
+        if !self.pin_windows.is_empty() {
+            subs.push(event::listen_with(|ev, _status, win_id| match ev {
+                Event::Mouse(mouse::Event::CursorEntered) => {
+                    Some(Message::PinHoverChanged(win_id, true))
+                }
+                Event::Mouse(mouse::Event::CursorLeft) => {
+                    Some(Message::PinHoverChanged(win_id, false))
+                }
+                _ => None,
+            }));
+        }
 
         // Keyboard subscription active whenever overlay, longshot, or any pin window is open
         if self.overlay_window_id.is_some()
@@ -335,7 +361,7 @@ impl DesktopApp {
             .values()
             .any(|wk| matches!(wk, WindowKind::Pin(p) if p.is_live_window()));
         if has_live_pin {
-            subs.push(time::every(Duration::from_millis(120)).map(|_| Message::LivePinTick));
+            subs.push(time::every(Duration::from_millis(160)).map(|_| Message::LivePinTick));
         }
 
         // Longshot auto-scroll timer
@@ -449,12 +475,34 @@ impl DesktopApp {
         };
 
         let (win_id, open_task) = window::open(settings);
-        let view_state = PinViewState::new(pin, initial_img, groups, lang);
+        let is_light = is_light_mode(&self.state.settings.read().theme_mode);
+        let view_state = PinViewState::new(pin, initial_img, groups, lang, is_light);
         self.pin_windows.insert(pin_id.clone(), win_id);
         self.windows
             .insert(win_id, WindowKind::Pin(Box::new(view_state)));
 
         open_task.map(move |id| Message::PinWindowOpened(id, pin_id.clone()))
+    }
+
+    fn clear_hovered_pin_if(&mut self, win_id: window::Id) {
+        if self.hovered_pin_window == Some(win_id) {
+            self.hovered_pin_window = None;
+            if let Some(ref mut hk) = self.hotkeys {
+                hk.set_pin_escape_active(false);
+            }
+        }
+    }
+
+    fn sync_theme_everywhere(&mut self, mode: &str) {
+        let normalized = normalize_theme_mode(mode);
+        let light = is_light_mode(&normalized);
+        for wk in self.windows.values_mut() {
+            match wk {
+                WindowKind::Pin(p) => p.is_light = light,
+                WindowKind::Dashboard(d) => d.settings.theme_mode = normalized.clone(),
+                _ => {}
+            }
+        }
     }
 
     fn apply_pin_opacity(&self, win_id: window::Id, opacity: f64) -> Task<Message> {
@@ -1652,10 +1700,12 @@ impl DesktopApp {
                 Task::none()
             }
             PinMessage::DoubleClicked | PinMessage::ClosePin => {
+                self.clear_hovered_pin_if(win_id);
                 let _ = ops::close_pin_record(&self.state, &pin_id);
                 self.pin_windows.remove(&pin_id);
                 self.windows.remove(&win_id);
                 self.refresh_open_dashboard();
+                self.prune_unused_memory();
                 window::close(win_id)
             }
         }
@@ -1777,12 +1827,14 @@ impl DesktopApp {
             DashboardMessage::ClosePin(pid) => {
                 let _ = ops::close_pin_record(&self.state, &pid);
                 let task = if let Some(pwin) = self.pin_windows.remove(&pid) {
+                    self.clear_hovered_pin_if(pwin);
                     self.windows.remove(&pwin);
                     window::close(pwin)
                 } else {
                     Task::none()
                 };
                 self.refresh_open_dashboard();
+                self.prune_unused_memory();
                 task
             }
             DashboardMessage::RestorePin(pid) => {
@@ -1796,8 +1848,10 @@ impl DesktopApp {
             DashboardMessage::DeletePin(pid) => {
                 let _ = self.state.storage.lock().delete_pin(&pid);
                 if let Some(pwin) = self.pin_windows.remove(&pid) {
+                    self.clear_hovered_pin_if(pwin);
                     self.windows.remove(&pwin);
                     self.refresh_open_dashboard();
+                    self.prune_unused_memory();
                     return window::close(pwin);
                 }
                 self.refresh_open_dashboard();
@@ -2387,6 +2441,7 @@ impl DesktopApp {
                             hk.apply_shortcuts(&saved.shortcuts);
                         }
                         self.sync_language_everywhere(&saved.language);
+                        self.sync_theme_everywhere(&saved.theme_mode);
                         self.refresh_open_dashboard();
                         set_toast(self, "Applied merged sync settings".into());
                     }
@@ -2517,6 +2572,7 @@ impl DesktopApp {
                             hk.apply_shortcuts(&saved.shortcuts);
                         }
                         self.sync_language_everywhere(&saved.language);
+                        self.sync_theme_everywhere(&saved.theme_mode);
                         set_toast(
                             self,
                             tr(&saved.language, "设置已保存并生效", "Settings saved").into(),
@@ -2526,6 +2582,19 @@ impl DesktopApp {
                 }
                 Task::none()
             }
+            DashboardMessage::SetThemeMode(mode) => {
+                let mut cfg = self.state.settings.read().clone();
+                cfg.theme_mode = normalize_theme_mode(&mode);
+                if let Ok(saved) = ops::save_settings(&self.state, cfg) {
+                    self.sync_theme_everywhere(&saved.theme_mode);
+                }
+                Task::none()
+            }
+            DashboardMessage::QuickToggleTheme => self.update(Message::ToggleTheme),
+            DashboardMessage::StartDrag => window::drag(win_id),
+            DashboardMessage::MinimizeWindow => window::minimize(win_id, true),
+            DashboardMessage::ToggleMaximize => window::toggle_maximize(win_id),
+            DashboardMessage::CloseWindow => self.update(Message::WindowCloseRequested(win_id)),
             DashboardMessage::QuitApp => self.update(Message::Quit),
         }
     }
@@ -2545,6 +2614,7 @@ impl DesktopApp {
                 NativeSignal::TrayRestoreLastClosed => self.update(Message::RestoreLastClosedPin),
                 NativeSignal::TrayToggleGroupPins => self.update(Message::ToggleGroupVisibility),
                 NativeSignal::TrayToggleDock => self.update(Message::ToggleDock),
+                NativeSignal::TrayToggleTheme => self.update(Message::ToggleTheme),
                 NativeSignal::TrayToggleLanguage => self.update(Message::ToggleLanguage),
                 NativeSignal::TrayOpenDashboard => self.update(Message::OpenDashboard),
                 NativeSignal::TrayQuit => self.update(Message::Quit),
@@ -2565,6 +2635,9 @@ impl DesktopApp {
                         }
                         Some(HotkeyAction::TogglePinsVisibility) => {
                             self.update(Message::ToggleGroupVisibility)
+                        }
+                        Some(HotkeyAction::CloseHoveredPin) => {
+                            self.update(Message::CloseHoveredPin)
                         }
                         None => Task::none(),
                     }
@@ -2832,6 +2905,57 @@ impl DesktopApp {
                 Task::batch(tasks)
             }
             Message::Pin(win_id, msg) => self.handle_pin_message(win_id, msg),
+            Message::PinHoverChanged(win_id, entered) => {
+                if !matches!(self.windows.get(&win_id), Some(WindowKind::Pin(_))) {
+                    return Task::none();
+                }
+                if entered {
+                    if let Some(prev) = self.hovered_pin_window {
+                        if prev != win_id {
+                            if let Some(WindowKind::Pin(old_pv)) = self.windows.get_mut(&prev) {
+                                old_pv.hovered = false;
+                            }
+                        }
+                    }
+                    if let Some(WindowKind::Pin(pv)) = self.windows.get_mut(&win_id) {
+                        pv.hovered = true;
+                    }
+                    self.hovered_pin_window = Some(win_id);
+                    if let Some(ref mut hk) = self.hotkeys {
+                        hk.set_pin_escape_active(true);
+                    }
+                } else {
+                    if let Some(WindowKind::Pin(pv)) = self.windows.get_mut(&win_id) {
+                        pv.hovered = false;
+                    }
+                    self.clear_hovered_pin_if(win_id);
+                }
+                Task::none()
+            }
+            Message::CloseHoveredPin => {
+                if self.overlay_window_id.is_some() {
+                    return self.update(Message::CancelCapture);
+                }
+                let Some(win_id) = self.hovered_pin_window.take() else {
+                    if let Some(ref mut hk) = self.hotkeys {
+                        hk.set_pin_escape_active(false);
+                    }
+                    return Task::none();
+                };
+                if let Some(ref mut hk) = self.hotkeys {
+                    hk.set_pin_escape_active(false);
+                }
+                let pin_id = match self.windows.get(&win_id) {
+                    Some(WindowKind::Pin(pv)) => pv.pin.id.clone(),
+                    _ => return Task::none(),
+                };
+                let _ = ops::close_pin_record(&self.state, &pin_id);
+                self.pin_windows.remove(&pin_id);
+                self.windows.remove(&win_id);
+                self.refresh_open_dashboard();
+                self.prune_unused_memory();
+                window::close(win_id)
+            }
             Message::PinOcrFinished(win_id, res) => {
                 if let Some(WindowKind::Pin(pv)) = self.windows.get_mut(&win_id) {
                     match res {
@@ -2930,6 +3054,7 @@ impl DesktopApp {
                 for p in pins {
                     if hidden {
                         if let Some(win_id) = self.pin_windows.remove(&p.id) {
+                            self.clear_hovered_pin_if(win_id);
                             self.windows.remove(&win_id);
                             tasks.push(window::close(win_id));
                         }
@@ -2941,6 +3066,9 @@ impl DesktopApp {
                 Task::batch(tasks)
             }
             Message::LivePinTick => {
+                if self.live_pin_in_flight {
+                    return Task::none();
+                }
                 let live_ids: Vec<(window::Id, String)> = self
                     .windows
                     .iter()
@@ -2949,11 +3077,35 @@ impl DesktopApp {
                         _ => None,
                     })
                     .collect();
-                for (wid, pid) in live_ids {
-                    match ops::capture_live_pin_frame(&self.state, &pid) {
+                if live_ids.is_empty() {
+                    return Task::none();
+                }
+                self.live_pin_in_flight = true;
+                let app_state = Arc::clone(&self.state);
+                Task::perform(
+                    async move {
+                        let (tx, rx) = iced::futures::channel::oneshot::channel();
+                        std::thread::spawn(move || {
+                            let results = live_ids
+                                .into_iter()
+                                .map(|(wid, pid)| {
+                                    (wid, ops::capture_live_pin_frame(&app_state, &pid))
+                                })
+                                .collect();
+                            let _ = tx.send(results);
+                        });
+                        rx.await.unwrap_or_default()
+                    },
+                    Message::LivePinFramesReady,
+                )
+            }
+            Message::LivePinFramesReady(results) => {
+                self.live_pin_in_flight = false;
+                for (wid, res) in results {
+                    match res {
                         Ok(Some(img)) => {
                             if let Some(WindowKind::Pin(pv)) = self.windows.get_mut(&wid) {
-                                pv.set_image(img);
+                                pv.set_live_frame(img);
                             }
                         }
                         Ok(None) => {
@@ -3004,21 +3156,33 @@ impl DesktopApp {
                 DockMessage::HideDock => self.update(Message::ToggleDock),
             },
 
-            // Dashboard
+            // Dashboard (frameless window with merged integrated titlebar)
             Message::OpenDashboard => {
                 if let Some(id) = self.dashboard_window_id {
                     self.refresh_open_dashboard();
                     return window::gain_focus(id);
                 }
                 let dash_state = self.build_dashboard_state(false);
+                #[cfg(target_os = "windows")]
+                let platform_specific = window::settings::PlatformSpecific {
+                    drag_and_drop: false,
+                    skip_taskbar: false,
+                    undecorated_shadow: true,
+                    corner_preference: window::settings::platform::CornerPreference::Round,
+                };
+                #[cfg(not(target_os = "windows"))]
+                let platform_specific = window::settings::PlatformSpecific::default();
+
                 let settings = window::Settings {
-                    size: Size::new(1020.0, 720.0),
+                    size: Size::new(1040.0, 720.0),
                     min_size: Some(Size::new(820.0, 560.0)),
                     position: window::Position::Centered,
                     visible: true,
                     resizable: true,
-                    decorations: true,
+                    decorations: false,
+                    transparent: false,
                     exit_on_close_request: false,
+                    platform_specific,
                     ..window::Settings::default()
                 };
                 let (win_id, open_task) = window::open(settings);
@@ -3501,10 +3665,19 @@ impl DesktopApp {
                         _ => {}
                     }
                 }
+                if self.hovered_pin_window.is_some()
+                    && matches!(
+                        key.as_ref(),
+                        keyboard::Key::Named(keyboard::key::Named::Escape)
+                    )
+                {
+                    return self.update(Message::CloseHoveredPin);
+                }
                 Task::none()
             }
 
             Message::WindowCloseRequested(win_id) => {
+                self.clear_hovered_pin_if(win_id);
                 let removed = self.windows.remove(&win_id);
                 if self.overlay_window_id == Some(win_id) {
                     self.overlay_window_id = None;
@@ -3536,6 +3709,7 @@ impl DesktopApp {
             }
 
             Message::WindowClosed(win_id) => {
+                self.clear_hovered_pin_if(win_id);
                 let removed = self.windows.remove(&win_id);
                 if self.overlay_window_id == Some(win_id) {
                     self.overlay_window_id = None;
@@ -3571,6 +3745,19 @@ impl DesktopApp {
                 };
                 if let Ok(saved) = ops::save_settings(&self.state, settings) {
                     self.sync_language_everywhere(&saved.language);
+                }
+                Task::none()
+            }
+
+            Message::ToggleTheme => {
+                let mut settings = self.state.settings.read().clone();
+                settings.theme_mode = if is_light_mode(&settings.theme_mode) {
+                    "dark".to_string()
+                } else {
+                    "light".to_string()
+                };
+                if let Ok(saved) = ops::save_settings(&self.state, settings) {
+                    self.sync_theme_everywhere(&saved.theme_mode);
                 }
                 Task::none()
             }

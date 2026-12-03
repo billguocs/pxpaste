@@ -2,6 +2,7 @@ use iced::widget::{button, container, mouse_area, row, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 
 use crate::i18n::tr;
+use crate::theme_ui::palette;
 
 #[derive(Debug, Clone)]
 pub enum DockMessage {
@@ -15,7 +16,10 @@ pub enum DockMessage {
 
 pub fn view_dock(lang: &str) -> Element<'_, DockMessage> {
     let drag_handle = mouse_area(
-        container(text("⋮⋮").size(14).color(Color::from_rgb8(148, 163, 184))).padding([4, 6]),
+        container(text("⋮⋮").size(14).style(|theme: &Theme| text::Style {
+            color: Some(palette(matches!(theme, Theme::Light)).text_muted),
+        }))
+        .padding([4, 6]),
     )
     .on_press(DockMessage::StartDrag);
 
@@ -40,14 +44,17 @@ pub fn view_dock(lang: &str) -> Element<'_, DockMessage> {
         .center_x(Length::Fill)
         .center_y(Length::Fill)
         .padding([6, 10])
-        .style(|_theme| container::Style {
-            background: Some(Background::Color(Color::from_rgba8(15, 23, 42, 0.94))),
-            border: Border {
-                color: Color::from_rgba8(148, 163, 184, 0.35),
-                width: 1.0,
-                radius: 22.0.into(),
-            },
-            ..Default::default()
+        .style(|theme: &Theme| {
+            let p = palette(matches!(theme, Theme::Light));
+            container::Style {
+                background: Some(Background::Color(p.card_bg)),
+                border: Border {
+                    color: p.border,
+                    width: 1.0,
+                    radius: 22.0.into(),
+                },
+                ..Default::default()
+            }
         })
         .into()
 }
@@ -56,24 +63,25 @@ fn dock_btn<'a>(label: &'a str, accent: bool, msg: DockMessage) -> Element<'a, D
     button(text(label).size(12))
         .padding([4, 9])
         .on_press(msg)
-        .style(move |_theme: &Theme, status| {
+        .style(move |theme: &Theme, status| {
+            let p = palette(matches!(theme, Theme::Light));
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
             let bg = if accent {
                 if hovered {
                     Color::from_rgb8(59, 130, 246)
                 } else {
-                    Color::from_rgb8(37, 99, 235)
+                    p.accent
                 }
             } else if hovered {
-                Color::from_rgba8(51, 65, 85, 0.95)
+                p.btn_hover
             } else {
-                Color::from_rgba8(30, 41, 59, 0.85)
+                p.btn_bg
             };
             button::Style {
                 background: Some(Background::Color(bg)),
-                text_color: Color::from_rgb8(248, 250, 252),
+                text_color: if accent { Color::WHITE } else { p.btn_text },
                 border: Border {
-                    color: Color::from_rgba8(148, 163, 184, 0.25),
+                    color: p.border,
                     width: 1.0,
                     radius: 8.0.into(),
                 },
