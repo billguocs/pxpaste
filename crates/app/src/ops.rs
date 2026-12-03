@@ -1194,7 +1194,10 @@ pub fn stop_recording(state: &AppState) -> Result<RecordingSummary, String> {
         let _ = handle.join();
     }
 
+    #[cfg(target_os = "windows")]
     let mut audio_wav_path = None;
+    #[cfg(not(target_os = "windows"))]
+    let audio_wav_path: Option<PathBuf> = None;
     #[cfg(target_os = "windows")]
     if let Some(audio) = rec.audio_handle.take() {
         if let Ok(pcm) = audio.stop() {
