@@ -4,6 +4,118 @@ use pxpaste_core::annotation::{AnnotationKind, AnnotationObject, RgbaColor};
 use pxpaste_core::document::MonitorSnapshot;
 use pxpaste_core::geometry::{sample_pixel_at_logical_point, LogicalRect, PointF64};
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn annotation_preview_uses_selection_origin_at_different_dpi_scales() {
+        let renderer = iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0));
+        for scale in [1.0, 1.25, 2.0] {
+            let mut frame = canvas::Frame::new(&renderer, Size::new(1600.0, 1000.0));
+            let selection = LogicalRect::new(-300.0, 100.0, 400.0, 200.0);
+            let local = Rectangle::new(Point::new(700.0, 500.0), Size::new(400.0, 200.0));
+            let annotation = AnnotationObject::new(
+                PALETTE[0],
+                2.0,
+                1.0,
+                AnnotationKind::Rect {
+                    x: 20.0 * scale,
+                    y: 30.0 * scale,
+                    width: 80.0 * scale,
+                    height: 60.0 * scale,
+                    filled: false,
+                },
+            );
+            draw_annotations_preview(&mut frame, &[], selection, scale, local, &[annotation]);
+            let iced_tiny_skia::geometry::Geometry::Live { primitives, .. } = frame.into_geometry()
+            else {
+                panic!("expected uncached preview geometry");
+            };
+            assert_eq!(primitives.len(), 1);
+            assert_eq!(
+                primitives[0].visible_bounds(),
+                Rectangle::new(Point::new(720.0, 530.0), Size::new(80.0, 60.0),)
+            );
+        }
+    }
+
+    #[test]
+    fn every_toolbar_annotation_draws_inside_an_offset_selection() {
+        use crate::overlay::{begin_draft_annotation, update_draft_annotation, OverlayTool};
+
+        let renderer = iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0));
+        let local = Rectangle::new(Point::new(700.0, 500.0), Size::new(400.0, 200.0));
+        let start = PointF64::new(40.0, 40.0);
+        let end = PointF64::new(120.0, 100.0);
+        let mut annotations = Vec::new();
+        for tool in [
+            OverlayTool::Rect,
+            OverlayTool::Ellipse,
+            OverlayTool::Arrow,
+            OverlayTool::Highlighter,
+            OverlayTool::Mosaic,
+            OverlayTool::Blur,
+            OverlayTool::Spotlight,
+            OverlayTool::Magnifier,
+        ] {
+            let mut annotation = begin_draft_annotation(tool, start, PALETTE[0], 3.0).unwrap();
+            update_draft_annotation(&mut annotation, start, end);
+            annotations.push(annotation);
+        }
+        for kind in [
+            AnnotationKind::StepNumber {
+                x: 40.0,
+                y: 40.0,
+                number: 1,
+                radius: 15.0,
+            },
+            AnnotationKind::Text {
+                x: 40.0,
+                y: 40.0,
+                content: "Test".into(),
+                font_size: 18.0,
+            },
+            AnnotationKind::Watermark {
+                text: "Test".into(),
+                font_size: 22.0,
+                angle_deg: -28.0,
+                tile: true,
+            },
+        ] {
+            annotations.push(AnnotationObject::new(PALETTE[0], 3.0, 1.0, kind));
+        }
+        for annotation in annotations {
+            let mut frame = canvas::Frame::new(&renderer, Size::new(1600.0, 1000.0));
+            draw_annotations_preview(
+                &mut frame,
+                &[],
+                LogicalRect::new(-300.0, 100.0, 400.0, 200.0),
+                1.0,
+                local,
+                std::slice::from_ref(&annotation),
+            );
+            let iced_tiny_skia::geometry::Geometry::Live {
+                primitives, text, ..
+            } = frame.into_geometry()
+            else {
+                panic!("expected uncached preview geometry");
+            };
+            assert!(
+                primitives
+                    .iter()
+                    .any(|p| p.visible_bounds().intersects(&local))
+                    || text
+                        .iter()
+                        .filter_map(|t| t.visible_bounds())
+                        .any(|b| b.intersects(&local)),
+                "annotation was rendered outside the selection: {:?}",
+                annotation.kind
+            );
+        }
+    }
+}
+
 pub const PALETTE: [RgbaColor; 8] = [
     RgbaColor::rgb(239, 68, 68),   // Red
     RgbaColor::rgb(245, 158, 11),  // Amber
@@ -87,8 +199,8 @@ fn ellipse_path(cx: f32, cy: f32, rx: f32, ry: f32) -> canvas::Path {
 }
 
 /// Renders committed + draft annotations clipped inside the local selection rectangle.
-pub fn draw_annotations_preview(
-    frame: &mut canvas::Frame,
+pub fn draw_annotations_preview<Renderer: iced::advanced::graphics::geometry::Renderer>(
+    frame: &mut canvas::Frame<Renderer>,
     snapshots: &[MonitorSnapshot],
     selection: LogicalRect,
     anchor_scale: f64,
@@ -115,6 +227,9 @@ pub fn draw_annotations_preview(
     };
 
     frame.with_clip(local_sel, |clipped| {
+        // Clipping sets the clip rectangle in canvas coordinates; it does not
+        // move the drawing origin. Annotation coordinates are selection-local.
+        clipped.translate(iced::Vector::new(local_sel.x, local_sel.y));
         for obj in annotations {
             if !obj.visible {
                 continue;

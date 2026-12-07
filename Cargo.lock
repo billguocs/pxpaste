@@ -3392,6 +3392,7 @@ dependencies = [
  "chrono",
  "global-hotkey",
  "iced",
+ "iced_tiny_skia",
  "image",
  "parking_lot",
  "pxpaste-app",
@@ -3404,6 +3405,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 

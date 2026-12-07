@@ -9,6 +9,8 @@ mod overlay;
 mod overlay_draw;
 mod pins;
 mod recorder;
+#[cfg(target_os = "windows")]
+mod single_instance;
 mod theme_ui;
 mod tray;
 
@@ -2820,23 +2822,30 @@ impl DesktopApp {
                 if !has_selection {
                     return Task::none();
                 }
-                Task::perform(
-                    async move {
-                        rfd::AsyncFileDialog::new()
-                            .set_file_name(format!(
-                                "pxpaste-{}.png",
-                                chrono::Utc::now().timestamp_millis()
-                            ))
-                            .add_filter("PNG Image", &["png"])
-                            .add_filter("JPEG Image", &["jpg", "jpeg"])
-                            .add_filter("WebP Image", &["webp"])
-                            .add_filter("TIFF Image", &["tiff", "tif"])
-                            .save_file()
-                            .await
-                            .map(|h| h.path().to_path_buf())
-                    },
-                    Message::OverlaySavePathPicked,
-                )
+                let Some(win_id) = self.overlay_window_id else {
+                    return Task::none();
+                };
+                // The overlay is always on top. Make the save dialog owned by
+                // it so Windows displays the dialog above the capture surface.
+                window::run(win_id, |win| {
+                    rfd::AsyncFileDialog::new()
+                        .set_parent(&win)
+                        .set_file_name(format!(
+                            "pxpaste-{}.png",
+                            chrono::Utc::now().timestamp_millis()
+                        ))
+                        .add_filter("PNG Image", &["png"])
+                        .add_filter("JPEG Image", &["jpg", "jpeg"])
+                        .add_filter("WebP Image", &["webp"])
+                        .add_filter("TIFF Image", &["tiff", "tif"])
+                        .save_file()
+                })
+                .then(|dialog| {
+                    Task::perform(
+                        async move { dialog.await.map(|h| h.path().to_path_buf()) },
+                        Message::OverlaySavePathPicked,
+                    )
+                })
             }
 
             Message::OverlaySavePathPicked(Some(path)) => {
@@ -4025,6 +4034,16 @@ fn main() -> iced::Result {
     if run_headless_cli_if_requested(&args) {
         return Ok(());
     }
+
+    #[cfg(target_os = "windows")]
+    let _instance_guard = match single_instance::InstanceGuard::acquire() {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return Ok(()),
+        Err(err) => {
+            eprintln!("PxPaste could not check for another running instance: {err}");
+            std::process::exit(1);
+        }
+    };
 
     tracing_subscriber::fmt()
         .with_env_filter(
