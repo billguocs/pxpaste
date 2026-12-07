@@ -9,6 +9,8 @@ mod overlay;
 mod overlay_draw;
 mod pins;
 mod recorder;
+#[cfg(target_os = "windows")]
+mod single_instance;
 mod theme_ui;
 mod tray;
 
@@ -4025,6 +4027,16 @@ fn main() -> iced::Result {
     if run_headless_cli_if_requested(&args) {
         return Ok(());
     }
+
+    #[cfg(target_os = "windows")]
+    let _instance_guard = match single_instance::InstanceGuard::acquire() {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return Ok(()),
+        Err(err) => {
+            eprintln!("PxPaste could not check for another running instance: {err}");
+            std::process::exit(1);
+        }
+    };
 
     tracing_subscriber::fmt()
         .with_env_filter(
