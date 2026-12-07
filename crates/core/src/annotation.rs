@@ -3,6 +3,36 @@ use uuid::Uuid;
 
 use crate::geometry::{LogicalRect, PointF64};
 
+/// Filled arrow outline shared by the live preview and image compositor.
+/// The shaft widens from a narrow tail to the base of a larger arrowhead.
+pub fn tapered_arrow_points(start: PointF64, end: PointF64, width: f64) -> Option<[PointF64; 7]> {
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let length = dx.hypot(dy);
+    if !length.is_finite() || length < 1.0 || !width.is_finite() {
+        return None;
+    }
+    let width = width.max(1.0);
+    let ux = dx / length;
+    let uy = dy / length;
+    let head_length = (width * 5.0).max(10.0).min(length * 0.45);
+    let head_half = (width * 2.2).min(head_length * 0.6);
+    let neck_half = (width * 0.65).min(head_half * 0.6);
+    let tail_half = (width * 0.1).min(neck_half * 0.3);
+    let base = PointF64::new(end.x - ux * head_length, end.y - uy * head_length);
+    let offset =
+        |point: PointF64, half: f64| PointF64::new(point.x - uy * half, point.y + ux * half);
+    Some([
+        offset(start, tail_half),
+        offset(base, neck_half),
+        offset(base, head_half),
+        end,
+        offset(base, -head_half),
+        offset(base, -neck_half),
+        offset(start, -tail_half),
+    ])
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TextMarkStyle {

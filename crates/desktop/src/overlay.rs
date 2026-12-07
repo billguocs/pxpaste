@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use iced::mouse;
 use iced::widget::{
-    button, canvas, column, container, image as iced_image, opaque, pin, row, stack, text,
-    text_input, Id, Space,
+    button, canvas, column, container, image as iced_image, mouse_area, opaque, pin, row, stack,
+    text, text_input, Id, Space,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Size, Theme,
@@ -78,7 +78,9 @@ pub enum OverlayMessage {
     DoubleClicked { logical: PointF64 },
     SelectTool(OverlayTool),
     SelectColor(usize),
-    CycleStrokeWidth,
+    ToolSizeChanged(String),
+    ToolSizeSubmitted,
+    ToolSizeScrolled(mouse::ScrollDelta),
     OpenWatermarkPrompt,
     InlineTextChanged(String),
     InlineTextSubmit,
@@ -130,7 +132,7 @@ pub struct OverlayViewState {
     // Annotation tools & history
     pub active_tool: OverlayTool,
     pub active_color_idx: usize,
-    pub stroke_width: f64,
+    pub tool_size: crate::tool_size::ToolSize,
     pub step_counter: u32,
     pub annotations: AnnotationHistory,
     pub draft_annotation: Option<AnnotationObject>,
@@ -195,7 +197,7 @@ impl OverlayViewState {
             copied_color_feedback: None,
             active_tool: OverlayTool::Select,
             active_color_idx: 0,
-            stroke_width: 3.0,
+            tool_size: crate::tool_size::ToolSize::default(),
             step_counter: 1,
             annotations: AnnotationHistory::default(),
             draft_annotation: None,
@@ -210,6 +212,20 @@ impl OverlayViewState {
 
     pub fn active_color(&self) -> RgbaColor {
         PALETTE[self.active_color_idx % PALETTE.len()]
+    }
+
+    pub fn sync_draft_size(&mut self) {
+        if let Some(draft) = self.draft_annotation.as_mut() {
+            draft.stroke_width = self.tool_size.value(self.active_tool);
+            match &mut draft.kind {
+                AnnotationKind::Magnifier { zoom, .. } => *zoom = self.tool_size.zoom,
+                AnnotationKind::Mosaic { block_size, .. } => {
+                    *block_size = self.tool_size.mosaic as u32
+                }
+                AnnotationKind::Blur { radius, .. } => *radius = self.tool_size.blur as u32,
+                _ => {}
+            }
+        }
     }
 
     pub fn local_to_logical(&self, pos: Point, bounds: Rectangle) -> PointF64 {
@@ -398,6 +414,9 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
         };
 
         match mouse_event {
+            mouse::Event::WheelScrolled { delta } if self.state.selection.is_some() => Some(
+                canvas::Action::publish(OverlayMessage::ToolSizeScrolled(*delta)).and_capture(),
+            ),
             mouse::Event::ButtonPressed(mouse::Button::Left) => {
                 let pos = cursor.position_in(bounds)?;
                 let now = Instant::now();
@@ -926,12 +945,27 @@ fn build_floating_toolbar(state: &OverlayViewState) -> Element<'_, OverlayMessag
     }
 
     bottom_row = bottom_row.push(Space::new().width(6));
-    bottom_row = bottom_row.push(tool_button(
-        format!("{}px", state.stroke_width as i32),
-        false,
-        false,
-        OverlayMessage::CycleStrokeWidth,
-    ));
+    bottom_row = bottom_row.push(
+        mouse_area(
+            row![
+                text_input("", &state.tool_size.input)
+                    .on_input(OverlayMessage::ToolSizeChanged)
+                    .on_submit(OverlayMessage::ToolSizeSubmitted)
+                    .size(12)
+                    .padding([3, 5])
+                    .width(52),
+                text(if state.active_tool == OverlayTool::Magnifier {
+                    "×"
+                } else {
+                    "px"
+                })
+                .size(12),
+            ]
+            .spacing(3)
+            .align_y(Alignment::Center),
+        )
+        .on_scroll(OverlayMessage::ToolSizeScrolled),
+    );
 
     let undo_btn = button(text(if en { "Undo" } else { "撤销" }).size(12))
         .padding([4, 8])
@@ -1103,14 +1137,14 @@ pub fn begin_draft_annotation(
             y: doc_pt.y,
             width: 0.0,
             height: 0.0,
-            block_size: 12,
+            block_size: stroke_width.round().clamp(1.0, 256.0) as u32,
         },
         OverlayTool::Blur => AnnotationKind::Blur {
             x: doc_pt.x,
             y: doc_pt.y,
             width: 0.0,
             height: 0.0,
-            radius: 8,
+            radius: stroke_width.round().clamp(1.0, 256.0) as u32,
         },
         OverlayTool::Spotlight => AnnotationKind::Spotlight {
             x: doc_pt.x,
@@ -1126,17 +1160,12 @@ pub fn begin_draft_annotation(
             dst_x: doc_pt.x,
             dst_y: doc_pt.y,
             radius: 52.0,
-            zoom: 2.2,
+            zoom: stroke_width.clamp(1.0, 32.0),
         },
         _ => return None,
     };
 
-    let sw = if tool == OverlayTool::Highlighter {
-        (stroke_width * 4.0).max(14.0)
-    } else {
-        stroke_width
-    };
-    Some(AnnotationObject::new(color, sw, 1.0, kind))
+    Some(AnnotationObject::new(color, stroke_width, 1.0, kind))
 }
 
 /// Updates an active draft annotation as the pointer drags across the canvas.
@@ -1212,6 +1241,28 @@ pub fn update_draft_annotation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_tools_use_the_entered_size_without_hidden_multipliers() {
+        for size in [2.0, 4.5, 16.0] {
+            let zoom = begin_draft_annotation(
+                OverlayTool::Magnifier,
+                PointF64::new(20.0, 20.0),
+                PALETTE[0],
+                size,
+            )
+            .unwrap();
+            assert!(matches!(zoom.kind, AnnotationKind::Magnifier { zoom, .. } if zoom == size));
+            let marker = begin_draft_annotation(
+                OverlayTool::Highlighter,
+                PointF64::new(20.0, 20.0),
+                PALETTE[0],
+                size,
+            )
+            .unwrap();
+            assert_eq!(marker.stroke_width, size);
+        }
+    }
 
     #[test]
     fn negative_monitor_coordinate_mapping_round_trips_accurately() {
