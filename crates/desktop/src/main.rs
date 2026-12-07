@@ -12,6 +12,7 @@ mod recorder;
 #[cfg(target_os = "windows")]
 mod single_instance;
 mod theme_ui;
+mod tool_size;
 mod tray;
 
 use std::collections::{HashMap, HashSet};
@@ -780,6 +781,7 @@ impl DesktopApp {
             OverlayMessage::SelectTool(tool) => {
                 if let Some(ov) = self.active_overlay_mut() {
                     ov.active_tool = tool;
+                    ov.tool_size.refresh_input(tool);
                     ov.inline_prompt = None;
                     if tool == OverlayTool::Polygon {
                         ov.polygon_points.clear();
@@ -794,20 +796,30 @@ impl DesktopApp {
                 }
                 Task::none()
             }
-            OverlayMessage::CycleStrokeWidth => {
+            OverlayMessage::ToolSizeChanged(input) => {
                 if let Some(ov) = self.active_overlay_mut() {
-                    ov.stroke_width = if ov.stroke_width <= 2.5 {
-                        4.0
-                    } else if ov.stroke_width <= 5.0 {
-                        7.0
-                    } else {
-                        2.0
-                    };
+                    ov.tool_size.edit(ov.active_tool, input);
+                    ov.sync_draft_size();
+                }
+                Task::none()
+            }
+            OverlayMessage::ToolSizeSubmitted => {
+                if let Some(ov) = self.active_overlay_mut() {
+                    ov.tool_size.refresh_input(ov.active_tool);
+                }
+                Task::none()
+            }
+            OverlayMessage::ToolSizeScrolled(delta) => {
+                if let Some(ov) = self.active_overlay_mut() {
+                    ov.tool_size.scroll(ov.active_tool, delta);
+                    ov.sync_draft_size();
                 }
                 Task::none()
             }
             OverlayMessage::OpenWatermarkPrompt => {
                 if let Some(ov) = self.active_overlay_mut() {
+                    ov.active_tool = OverlayTool::Text;
+                    ov.tool_size.refresh_input(OverlayTool::Text);
                     let center = Point::new(
                         (ov.viewport_size.width * 0.5 - 180.0).max(20.0),
                         (ov.viewport_size.height * 0.5 - 24.0).max(20.0),
@@ -836,7 +848,7 @@ impl DesktopApp {
                         let trimmed = prompt.value.trim().to_string();
                         if !trimmed.is_empty() {
                             let color = ov.active_color();
-                            let sw = ov.stroke_width;
+                            let sw = ov.tool_size.stroke;
                             let obj = if prompt.is_watermark {
                                 AnnotationObject::new(
                                     color,
@@ -844,7 +856,7 @@ impl DesktopApp {
                                     1.0,
                                     AnnotationKind::Watermark {
                                         text: trimmed,
-                                        font_size: 22.0,
+                                        font_size: ov.tool_size.text,
                                         angle_deg: -28.0,
                                         tile: true,
                                     },
@@ -858,7 +870,7 @@ impl DesktopApp {
                                         x: prompt.doc_pos.x,
                                         y: prompt.doc_pos.y,
                                         content: trimmed,
-                                        font_size: (sw * 6.0).max(18.0),
+                                        font_size: ov.tool_size.text,
                                     },
                                 )
                             };
@@ -958,13 +970,13 @@ impl DesktopApp {
                                 ov.step_counter += 1;
                                 let obj = AnnotationObject::new(
                                     ov.active_color(),
-                                    ov.stroke_width,
+                                    ov.tool_size.stroke,
                                     1.0,
                                     AnnotationKind::StepNumber {
                                         x: doc_pt.x,
                                         y: doc_pt.y,
                                         number: num,
-                                        radius: 15.0,
+                                        radius: ov.tool_size.step * 0.5,
                                     },
                                 );
                                 ov.annotations.push(obj);
@@ -983,7 +995,7 @@ impl DesktopApp {
                                 ov.active_tool,
                                 doc_pt,
                                 ov.active_color(),
-                                ov.stroke_width,
+                                ov.tool_size.value(ov.active_tool),
                             ) {
                                 ov.drag_mode = DragMode::DrawingAnnotation;
                                 ov.draft_annotation = Some(draft);

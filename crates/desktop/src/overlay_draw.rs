@@ -294,33 +294,21 @@ pub fn draw_annotations_preview<Renderer: iced::advanced::graphics::geometry::Re
                     );
                 }
                 AnnotationKind::Arrow { x1, y1, x2, y2, .. } => {
-                    let p1 = doc_to_local(*x1, *y1);
-                    let p2 = doc_to_local(*x2, *y2);
-                    let angle = (p2.y - p1.y).atan2(p2.x - p1.x);
-                    let head_len = (sw * 4.2).max(12.0);
-                    let wing1 = Point::new(
-                        p2.x - head_len * (angle - 0.45).cos(),
-                        p2.y - head_len * (angle - 0.45).sin(),
-                    );
-                    let wing2 = Point::new(
-                        p2.x - head_len * (angle + 0.45).cos(),
-                        p2.y - head_len * (angle + 0.45).sin(),
-                    );
-                    let shaft = canvas::Path::line(p1, p2);
-                    clipped.stroke(
-                        &shaft,
-                        canvas::Stroke::default()
-                            .with_color(color)
-                            .with_width(sw)
-                            .with_line_cap(canvas::LineCap::Round),
-                    );
-                    let head = canvas::Path::new(|b| {
-                        b.move_to(p2);
-                        b.line_to(wing1);
-                        b.line_to(wing2);
+                    let Some(points) = pxpaste_core::annotation::tapered_arrow_points(
+                        PointF64::new(*x1, *y1),
+                        PointF64::new(*x2, *y2),
+                        obj.stroke_width,
+                    ) else {
+                        continue;
+                    };
+                    let arrow = canvas::Path::new(|b| {
+                        b.move_to(doc_to_local(points[0].x, points[0].y));
+                        for point in &points[1..] {
+                            b.line_to(doc_to_local(point.x, point.y));
+                        }
                         b.close();
                     });
-                    clipped.fill(&head, color);
+                    clipped.fill(&arrow, color);
                 }
                 AnnotationKind::Freehand {
                     points,
@@ -360,7 +348,7 @@ pub fn draw_annotations_preview<Renderer: iced::advanced::graphics::geometry::Re
                     height,
                     block_size,
                 } => {
-                    let bs = (*block_size as f64).max(6.0);
+                    let bs = (*block_size as f64).max(2.0);
                     let cols = ((*width / bs).ceil() as usize).clamp(1, 64);
                     let rows = ((*height / bs).ceil() as usize).clamp(1, 64);
                     let step_x = *width / cols as f64;
@@ -480,7 +468,7 @@ pub fn draw_annotations_preview<Renderer: iced::advanced::graphics::geometry::Re
                 } => {
                     let dst = doc_to_local(*dst_x, *dst_y);
                     let r = ((*radius * s_avg).max(16.0)) as f32;
-                    let z = (*zoom).max(1.2);
+                    let z = (*zoom).clamp(1.0, 32.0);
                     let circle = canvas::Path::circle(dst, r);
                     clipped.fill(&circle, Color::from_rgba8(15, 23, 42, 0.92));
 
@@ -552,7 +540,7 @@ pub fn draw_annotations_preview<Renderer: iced::advanced::graphics::geometry::Re
                     font_size,
                 } => {
                     let pos = doc_to_local(*x, *y);
-                    let fs = (*font_size * s_avg).max(12.0) as f32;
+                    let fs = (*font_size * s_avg).max(1.0) as f32;
                     clipped.fill_text(canvas::Text {
                         content: content.clone(),
                         position: pos,
@@ -567,7 +555,7 @@ pub fn draw_annotations_preview<Renderer: iced::advanced::graphics::geometry::Re
                     angle_deg,
                     tile,
                 } => {
-                    let fs = (*font_size * s_avg).max(14.0) as f32;
+                    let fs = (*font_size * s_avg).max(1.0) as f32;
                     let wm_color = rgba_to_iced(obj.color, obj.opacity * 0.28);
                     let angle_rad = (*angle_deg as f32).to_radians();
                     if *tile {

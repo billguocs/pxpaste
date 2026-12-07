@@ -90,11 +90,7 @@ fn render_annotation(canvas: &mut RgbaImage, obj: &AnnotationObject) {
             } else {
                 rgba
             };
-            let width = if *highlighter {
-                obj.stroke_width.max(10.0)
-            } else {
-                obj.stroke_width
-            };
+            let width = obj.stroke_width;
             draw_polyline(canvas, points, width, color, *highlighter);
         }
         AnnotationKind::Mosaic {
@@ -198,7 +194,7 @@ fn render_annotation(canvas: &mut RgbaImage, obj: &AnnotationObject) {
             content,
             font_size,
         } => {
-            draw_text(canvas, *x, *y, content, font_size.max(10.0), rgba);
+            draw_text(canvas, *x, *y, content, font_size.max(1.0), rgba);
         }
     }
 }
@@ -509,31 +505,17 @@ fn draw_arrow(
     stroke_width: f64,
     rgba: [u8; 4],
 ) {
-    let dx = x2 - x1;
-    let dy = y2 - y1;
-    let len = (dx * dx + dy * dy).sqrt();
-    if len < 1.0 {
+    let Some(points) = crate::annotation::tapered_arrow_points(
+        PointF64::new(x1, y1),
+        PointF64::new(x2, y2),
+        stroke_width,
+    ) else {
         return;
-    }
-
-    let head_len = (stroke_width * 4.5).clamp(12.0, len * 0.45);
-    let head_half_width = head_len * 0.48;
-    let ux = dx / len;
-    let uy = dy / len;
-    let px = -uy;
-    let py = ux;
-
-    let shaft_end_x = x2 - ux * (head_len * 0.72);
-    let shaft_end_y = y2 - uy * (head_len * 0.72);
-    draw_thick_segment(canvas, x1, y1, shaft_end_x, shaft_end_y, stroke_width, rgba);
-
-    // Filled triangle arrowhead
-    let base_x = x2 - ux * head_len;
-    let base_y = y2 - uy * head_len;
-    let p_tip = (x2, y2);
-    let p_left = (base_x + px * head_half_width, base_y + py * head_half_width);
-    let p_right = (base_x - px * head_half_width, base_y - py * head_half_width);
-    fill_triangle(canvas, p_tip, p_left, p_right, rgba);
+    };
+    let p = points.map(|point| (point.x, point.y));
+    fill_triangle(canvas, p[0], p[1], p[5], rgba);
+    fill_triangle(canvas, p[0], p[5], p[6], rgba);
+    fill_triangle(canvas, p[2], p[3], p[4], rgba);
 }
 
 fn fill_triangle(
@@ -747,7 +729,7 @@ fn apply_magnifier(
     border_rgba: [u8; 4],
 ) {
     let r = radius.clamp(16.0, 400.0);
-    let z = zoom.clamp(1.2, 8.0);
+    let z = zoom.clamp(1.0, 32.0);
     let snapshot = canvas.clone();
 
     let x0 = (dst_x - r - 1.0).floor().max(0.0) as u32;
@@ -790,7 +772,7 @@ fn apply_watermark(
     if text.trim().is_empty() {
         return;
     }
-    let size = font_size.clamp(12.0, 96.0);
+    let size = font_size.clamp(1.0, 512.0);
     let wm_alpha = ((rgba[3] as f64) * 0.35).round().clamp(12.0, 180.0) as u8;
     let color = [rgba[0], rgba[1], rgba[2], wm_alpha];
 
@@ -1146,6 +1128,59 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tapered_arrows_widen_towards_the_head_and_render_short_drags() {
+        let mut image = super::RgbaImage::new_transparent(240, 100);
+        super::draw_arrow(&mut image, 20.0, 50.0, 220.0, 50.0, 10.0, [255, 0, 0, 255]);
+        let thickness = |x| {
+            (0..100)
+                .filter(|y| image.get_pixel(x, *y).unwrap()[3] > 0)
+                .count()
+        };
+        assert!(thickness(180) > thickness(140));
+        assert!(thickness(140) > thickness(30));
+        for length in [0.0, 0.5, 2.0, 10.0, 20.0] {
+            super::draw_arrow(
+                &mut image,
+                20.0,
+                20.0,
+                20.0 + length,
+                20.0,
+                100.0,
+                [255, 0, 0, 255],
+            );
+        }
+    }
+
+    #[test]
+    fn magnifier_export_uses_the_requested_zoom_including_above_eight() {
+        let mut source = super::RgbaImage::new_transparent(200, 100);
+        for y in 0..100 {
+            for x in 0..200 {
+                source.set_pixel(x, y, [x as u8, y as u8, 0, 255]);
+            }
+        }
+        for zoom in [1.0, 2.0, 4.0, 16.0, 32.0] {
+            let mut image = source.clone();
+            super::apply_magnifier(
+                &mut image,
+                50.0,
+                50.0,
+                150.0,
+                50.0,
+                25.0,
+                zoom,
+                [255, 0, 0, 255],
+            );
+            let sample_x = (50.0 + 12.5 / zoom).round() as u32;
+            let sample_y = (50.0 + 0.5 / zoom).round() as u32;
+            assert_eq!(
+                image.get_pixel(162, 50),
+                source.get_pixel(sample_x, sample_y)
+            );
+        }
+    }
+
     use super::*;
     use crate::annotation::RgbaColor;
     use crate::geometry::LogicalRect;
