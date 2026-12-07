@@ -3392,6 +3392,7 @@ dependencies = [
  "chrono",
  "global-hotkey",
  "iced",
+ "iced_tiny_skia",
  "image",
  "parking_lot",
  "pxpaste-app",
