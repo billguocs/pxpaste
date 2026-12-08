@@ -3387,7 +3387,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "pxpaste"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "global-hotkey",
@@ -3411,7 +3411,7 @@ dependencies = [
 
 [[package]]
 name = "pxpaste-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3429,7 +3429,7 @@ dependencies = [
 
 [[package]]
 name = "pxpaste-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "fontdue",
@@ -3443,7 +3443,7 @@ dependencies = [
 
 [[package]]
 name = "pxpaste-media"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "flate2",
@@ -3460,7 +3460,7 @@ dependencies = [
 
 [[package]]
 name = "pxpaste-platform"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "core-foundation 0.10.1",
  "core-graphics 0.24.0",
