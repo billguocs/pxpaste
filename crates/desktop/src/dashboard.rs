@@ -31,6 +31,7 @@ pub enum DashboardTab {
     Studio,
     Tools,
     Settings,
+    About,
 }
 
 #[derive(Debug, Clone)]
@@ -255,6 +256,7 @@ pub fn view_dashboard(st: &DashboardState) -> Element<'_, DashboardMessage> {
         DashboardTab::Studio => tr(lang, "OCR 与 AI 工作台", "OCR & AI Studio"),
         DashboardTab::Tools => tr(lang, "工具与云同步", "Tools & Sync"),
         DashboardTab::Settings => tr(lang, "设置", "Settings"),
+        DashboardTab::About => tr(lang, "关于", "About"),
     };
 
     // Merged frameless titlebar integrated into the application page (cross-platform Windows & macOS)
@@ -322,8 +324,6 @@ pub fn view_dashboard(st: &DashboardState) -> Element<'_, DashboardMessage> {
 
     let sidebar = container(
         column![
-            text("v0.1.0 · Rust + Iced").size(11).style(txt_muted),
-            Space::new().height(6),
             nav_btn(
                 tr(lang, "概览", "Overview"),
                 None,
@@ -359,6 +359,12 @@ pub fn view_dashboard(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 None,
                 st.active_tab == DashboardTab::Settings,
                 DashboardMessage::SelectTab(DashboardTab::Settings),
+            ),
+            nav_btn(
+                tr(lang, "关于", "About"),
+                None,
+                st.active_tab == DashboardTab::About,
+                DashboardMessage::SelectTab(DashboardTab::About),
             ),
             Space::new().height(Length::Fill),
             dash_btn(
@@ -400,6 +406,21 @@ pub fn view_dashboard(st: &DashboardState) -> Element<'_, DashboardMessage> {
         DashboardTab::Studio => view_studio(st),
         DashboardTab::Tools => view_tools(st),
         DashboardTab::Settings => view_settings(st),
+        DashboardTab::About => card(
+            column![
+                text(format!(
+                    "{} {}",
+                    tr(lang, "版本", "Version"),
+                    env!("CARGO_PKG_VERSION")
+                ))
+                .size(14)
+                .style(txt_primary),
+                text(format!("{} billguocs", tr(lang, "开发者", "Developer")))
+                    .size(14)
+                    .style(txt_primary),
+            ]
+            .spacing(8),
+        ),
     };
 
     let mut content_col = column![].spacing(12).width(Length::Fill);
@@ -425,6 +446,9 @@ pub fn view_dashboard(st: &DashboardState) -> Element<'_, DashboardMessage> {
 
     let main_area = container(
         scrollable(content_col)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::hidden(),
+            ))
             .width(Length::Fill)
             .height(Length::Fill),
     )
@@ -484,8 +508,8 @@ fn view_overview(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 .style(txt_primary),
             text(tr(
                 lang,
-                "原生 Rust + Iced 跨屏冻结截图、源像素标注与桌面贴图。",
-                "Native Rust + Iced multi-monitor capture, source-pixel annotation, and desktop pinning.",
+                "跨屏冻结截图、源像素标注与桌面贴图。",
+                "Multi-monitor capture, source-pixel annotation, and desktop pinning.",
             ))
             .size(12.5)
             .style(txt_muted),

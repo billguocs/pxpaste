@@ -19,6 +19,16 @@
     <Property Id="ARPHELPLINK" Value="https://github.com/billguocs/pxpaste" />
     <Property Id="ARPNOREPAIR" Value="yes" Secure="yes" />
 
+    <StandardDirectory Id="SystemFolder" />
+    <!-- Unlock the executable before Windows Installer checks for files in use. -->
+    <CustomAction Id="StopPxPaste"
+      Directory="SystemFolder"
+      ExeCommand='"[SystemFolder]taskkill.exe" /F /IM pxpaste.exe'
+      Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="StopPxPaste" Before="InstallValidate" Condition="NOT Installed OR REINSTALL" />
+    </InstallExecuteSequence>
+
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="ProgramsLocalFolder" Name="Programs">
         <Directory Id="INSTALLFOLDER" Name="PxPaste" />

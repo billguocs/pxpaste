@@ -2,10 +2,12 @@ use std::sync::OnceLock;
 
 use iced::futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use parking_lot::Mutex;
-use pxpaste_core::settings::normalize_language;
+use pxpaste_core::settings::{normalize_language, AppSettings};
 use tracing::warn;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+use crate::hotkeys::parse_hotkey;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeSignal {
@@ -104,15 +106,36 @@ fn tray_text(lang: &str) -> TrayText {
     }
 }
 
-fn build_menu(lang: &str) -> Result<Menu, String> {
-    let txt = tray_text(lang);
+fn build_menu(settings: &AppSettings) -> Result<Menu, String> {
+    let txt = tray_text(&settings.language);
+    let shortcuts = &settings.shortcuts;
     let menu = Menu::new();
-    let capture = MenuItem::with_id(MenuId::new(ID_CAPTURE), txt.capture, true, None);
-    let capture_copy =
-        MenuItem::with_id(MenuId::new(ID_CAPTURE_COPY), txt.capture_copy, true, None);
-    let pin_clip = MenuItem::with_id(MenuId::new(ID_PIN_CLIP), txt.pin_clip, true, None);
-    let restore_pin = MenuItem::with_id(MenuId::new(ID_RESTORE_PIN), txt.restore_pin, true, None);
-    let toggle_pins = MenuItem::with_id(MenuId::new(ID_TOGGLE_PINS), txt.toggle_pins, true, None);
+    let shortcut_item = |id, label: &str, shortcut: &str| {
+        let shortcut = shortcut.trim();
+        let text = if parse_hotkey(shortcut).is_ok() {
+            format!("{label} ({shortcut})")
+        } else {
+            label.to_owned()
+        };
+        MenuItem::with_id(MenuId::new(id), text, true, None)
+    };
+    let capture = shortcut_item(ID_CAPTURE, txt.capture, &shortcuts.capture);
+    let capture_copy = shortcut_item(
+        ID_CAPTURE_COPY,
+        txt.capture_copy,
+        &shortcuts.capture_and_copy,
+    );
+    let pin_clip = shortcut_item(ID_PIN_CLIP, txt.pin_clip, &shortcuts.pin_clipboard);
+    let restore_pin = shortcut_item(
+        ID_RESTORE_PIN,
+        txt.restore_pin,
+        &shortcuts.restore_last_closed,
+    );
+    let toggle_pins = shortcut_item(
+        ID_TOGGLE_PINS,
+        txt.toggle_pins,
+        &shortcuts.toggle_pins_visibility,
+    );
     let toggle_dock = MenuItem::with_id(MenuId::new(ID_TOGGLE_DOCK), txt.toggle_dock, true, None);
     let sep1 = PredefinedMenuItem::separator();
     let toggle_theme =
@@ -155,10 +178,10 @@ pub struct NativeTray {
 
 impl NativeTray {
     /// Initializes the OS system tray icon on the main UI thread.
-    pub fn new(lang: &str) -> Result<Self, String> {
-        let menu = build_menu(lang)?;
+    pub fn new(settings: &AppSettings) -> Result<Self, String> {
+        let menu = build_menu(settings)?;
         let icon = load_tray_icon()?;
-        let txt = tray_text(lang);
+        let txt = tray_text(&settings.language);
 
         MenuEvent::set_event_handler(Some(|ev: MenuEvent| match ev.id.0.as_str() {
             ID_CAPTURE => emit_signal(NativeSignal::TrayCapture),
@@ -187,6 +210,7 @@ impl NativeTray {
 
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
             .with_tooltip(txt.tooltip)
             .with_icon(icon)
             .build()
@@ -195,9 +219,9 @@ impl NativeTray {
         Ok(Self { tray })
     }
 
-    pub fn refresh_language(&self, lang: &str) {
-        let txt = tray_text(lang);
-        match build_menu(lang) {
+    pub fn refresh(&self, settings: &AppSettings) {
+        let txt = tray_text(&settings.language);
+        match build_menu(settings) {
             Ok(menu) => self.tray.set_menu(Some(Box::new(menu))),
             Err(err) => warn!(error = %err, "failed to rebuild tray menu"),
         }

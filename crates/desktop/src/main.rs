@@ -42,7 +42,7 @@ use pxpaste_core::compositor::composite_document;
 use pxpaste_core::document::RgbaImage;
 use pxpaste_core::geometry::{LogicalRect, PhysicalRect, PointF64};
 use pxpaste_core::pin::{PinContent, PinItem};
-use pxpaste_core::settings::{normalize_language, normalize_theme_mode, ExportFormat};
+use pxpaste_core::settings::{normalize_language, normalize_theme_mode, AppSettings, ExportFormat};
 use pxpaste_core::sync::{
     apply_sync_envelope, extract_sync_envelope, merge_sync_envelopes, CloudSyncEnvelope,
 };
@@ -237,7 +237,7 @@ impl DesktopApp {
         };
 
         let settings = app_state.settings.read().clone();
-        let tray = match NativeTray::new(&settings.language) {
+        let tray = match NativeTray::new(&settings) {
             Ok(t) => Some(t),
             Err(err) => {
                 warn!(error = %err, "system tray initialization failed");
@@ -701,10 +701,11 @@ impl DesktopApp {
         }
     }
 
-    fn sync_language_everywhere(&mut self, lang: &str) {
+    fn sync_tray_and_language(&mut self, settings: &AppSettings) {
         if let Some(ref tray) = self.tray {
-            tray.refresh_language(lang);
+            tray.refresh(settings);
         }
+        let lang = &settings.language;
         for wk in self.windows.values_mut() {
             match wk {
                 WindowKind::Overlay(ov) => ov.language = lang.to_string(),
@@ -1778,7 +1779,7 @@ impl DesktopApp {
                 let mut cfg = self.state.settings.read().clone();
                 cfg.language = normalize_language(&lang);
                 if let Ok(saved) = ops::save_settings(&self.state, cfg) {
-                    self.sync_language_everywhere(&saved.language);
+                    self.sync_tray_and_language(&saved);
                 }
                 Task::none()
             }
@@ -2454,7 +2455,7 @@ impl DesktopApp {
                         if let Some(ref mut hk) = self.hotkeys {
                             hk.apply_shortcuts(&saved.shortcuts);
                         }
-                        self.sync_language_everywhere(&saved.language);
+                        self.sync_tray_and_language(&saved);
                         self.sync_theme_everywhere(&saved.theme_mode);
                         self.refresh_open_dashboard();
                         set_toast(self, "Applied merged sync settings".into());
@@ -2585,7 +2586,7 @@ impl DesktopApp {
                         if let Some(ref mut hk) = self.hotkeys {
                             hk.apply_shortcuts(&saved.shortcuts);
                         }
-                        self.sync_language_everywhere(&saved.language);
+                        self.sync_tray_and_language(&saved);
                         self.sync_theme_everywhere(&saved.theme_mode);
                         set_toast(
                             self,
@@ -3181,7 +3182,7 @@ impl DesktopApp {
             Message::OpenDashboard => {
                 if let Some(id) = self.dashboard_window_id {
                     self.refresh_open_dashboard();
-                    return window::gain_focus(id);
+                    return window::minimize(id, false).chain(window::gain_focus(id));
                 }
                 let dash_state = self.build_dashboard_state(false);
                 #[cfg(target_os = "windows")]
@@ -3765,7 +3766,7 @@ impl DesktopApp {
                     "en-US".to_string()
                 };
                 if let Ok(saved) = ops::save_settings(&self.state, settings) {
-                    self.sync_language_everywhere(&saved.language);
+                    self.sync_tray_and_language(&saved);
                 }
                 Task::none()
             }

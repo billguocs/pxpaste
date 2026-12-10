@@ -1,4 +1,5 @@
 !include "MUI2.nsh"
+!include "LogicLib.nsh"
 
 !ifndef APP_VERSION
   !define APP_VERSION "0.1.0"
@@ -41,11 +42,12 @@ SetCompressor /SOLID lzma
 Section "PxPaste" SecMain
   SectionIn RO
 
-  ; Ensure any running previous instance exits cleanly before overwrite so only one tray exists
-  nsExec::ExecToStack 'taskkill /IM pxpaste.exe /T'
+  ; Stop the tray process before overwriting its executable.
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM pxpaste.exe'
   Pop $0
-  Pop $1
-  Sleep 400
+  ${If} $0 == 0
+    Sleep 400
+  ${EndIf}
 
   SetOutPath "$INSTDIR"
   File "/oname=pxpaste.exe" "${EXE_SOURCE}"

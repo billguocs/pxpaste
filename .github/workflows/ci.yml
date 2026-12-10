@@ -62,6 +62,35 @@ jobs:
             $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($file.Name)" | Set-Content "dist/$($file.Name).sha256" -Encoding ascii
           }
+      - name: Verify Windows installers can replace a running PxPaste
+        run: |
+          $installedApp = Join-Path $env:LOCALAPPDATA 'Programs/PxPaste/pxpaste.exe'
+          $msi = (Get-Item dist/*.msi).FullName
+          $nsis = (Get-Item dist/*-setup.exe).FullName
+
+          function Invoke-Installer($file, $arguments) {
+            $installer = Start-Process -FilePath $file -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
+            if ($installer.ExitCode -ne 0) { throw "$file exited with code $($installer.ExitCode)" }
+          }
+
+          function Test-Reinstall($file, $arguments) {
+            $app = Start-Process -FilePath $installedApp -WindowStyle Hidden -PassThru
+            try {
+              if ($app.WaitForExit(1000)) { throw 'PxPaste exited before the installer could be tested' }
+              Invoke-Installer $file $arguments
+              if (-not $app.WaitForExit(5000)) { throw 'PxPaste is still running after installation' }
+              $expectedHash = (Get-FileHash target/release/pxpaste.exe).Hash
+              if ((Get-FileHash $installedApp).Hash -ne $expectedHash) { throw 'Installed executable does not match the build' }
+            } finally {
+              if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
+            }
+          }
+
+          Invoke-Installer msiexec.exe "/i `"$msi`" /qn /norestart"
+          Test-Reinstall msiexec.exe "/i `"$msi`" REINSTALL=ALL REINSTALLMODE=amus /qn /norestart"
+          Invoke-Installer msiexec.exe "/x `"$msi`" /qn /norestart"
+          Invoke-Installer $nsis '/S'
+          Test-Reinstall $nsis '/S'
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows-x64
