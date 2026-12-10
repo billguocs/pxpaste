@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::sync::OnceLock;
 
 use iced::widget::{
-    button, checkbox, column, container, image as iced_image, mouse_area, row, scrollable, slider,
-    text, text_input, Space,
+    button, checkbox, column, container, image as iced_image, mouse_area, rich_text, row,
+    scrollable, slider, span, text, text_input, Space,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 use pxpaste_app::ops::DiagnosticsSnapshot;
@@ -25,6 +26,8 @@ use crate::i18n::{is_en, tr};
 use crate::theme_ui::{is_light_mode, palette};
 
 const HISTORY_PAGE_SIZE: usize = 12;
+pub const DEVELOPER_PROFILE_URL: &str = "https://github.com/billguocs";
+const DEVELOPER_NAME: &str = "billguocs";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DashboardTab {
@@ -43,6 +46,7 @@ pub enum DashboardMessage {
     Refresh,
     QuickToggleLanguage,
     SetLanguage(String),
+    OpenDeveloperProfile,
     // Overview
     CaptureRegion,
     CaptureAndCopy,
@@ -431,21 +435,7 @@ pub fn view_dashboard(st: &DashboardState) -> Element<'_, DashboardMessage> {
         DashboardTab::Studio => view_studio(st),
         DashboardTab::Tools => view_tools(st),
         DashboardTab::Settings => view_settings(st),
-        DashboardTab::About => card(
-            column![
-                text(format!(
-                    "{} {}",
-                    tr(lang, "版本", "Version"),
-                    env!("CARGO_PKG_VERSION")
-                ))
-                .size(14)
-                .style(txt_primary),
-                text(format!("{} billguocs", tr(lang, "开发者", "Developer")))
-                    .size(14)
-                    .style(txt_primary),
-            ]
-            .spacing(8),
-        ),
+        DashboardTab::About => view_about(lang, light),
     };
 
     let mut content_col = column![].spacing(12).width(Length::Fill);
@@ -1864,6 +1854,68 @@ fn view_tools(st: &DashboardState) -> Element<'_, DashboardMessage> {
     ]
     .spacing(14)
     .into()
+}
+
+fn view_about(lang: &str, light: bool) -> Element<'_, DashboardMessage> {
+    // Official light and dark marks from https://brand.github.com/foundations/logo.
+    static MARK_ON_LIGHT: OnceLock<iced_image::Handle> = OnceLock::new();
+    static MARK_ON_DARK: OnceLock<iced_image::Handle> = OnceLock::new();
+    let (mark, png): (_, &[u8]) = if light {
+        (
+            &MARK_ON_LIGHT,
+            include_bytes!("../../../assets/icons/github-mark.png"),
+        )
+    } else {
+        (
+            &MARK_ON_DARK,
+            include_bytes!("../../../assets/icons/github-mark-white.png"),
+        )
+    };
+    let icon = iced_image::Image::new(
+        mark.get_or_init(|| iced_image::Handle::from_bytes(png))
+            .clone(),
+    )
+    .width(16)
+    .height(16);
+    let developer_link = button(
+        row![
+            icon,
+            rich_text::<(), _, _, _>([span(DEVELOPER_NAME).underline(true)]).size(14)
+        ]
+        .align_y(Alignment::Center)
+        .spacing(6),
+    )
+    .padding([3, 0])
+    .on_press(DashboardMessage::OpenDeveloperProfile)
+    .style(|theme: &Theme, status| {
+        let p = palette(matches!(theme, Theme::Light));
+        button::Style {
+            text_color: if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                p.accent_text.scale_alpha(0.8)
+            } else {
+                p.accent_text
+            },
+            ..Default::default()
+        }
+    });
+
+    let label = |value: &'static str| text(value).width(84).size(14).style(txt_secondary);
+    card(
+        column![
+            row![
+                label(tr(lang, "版本", "Version")),
+                text(env!("CARGO_PKG_VERSION")).size(14).style(txt_primary)
+            ]
+            .align_y(Alignment::Center),
+            row![label(tr(lang, "开发者", "Developer")), developer_link].align_y(Alignment::Center),
+            row![
+                label(tr(lang, "许可证", "License")),
+                text(env!("CARGO_PKG_LICENSE")).size(14).style(txt_primary)
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8),
+    )
 }
 
 fn view_settings(st: &DashboardState) -> Element<'_, DashboardMessage> {

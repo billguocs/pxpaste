@@ -58,7 +58,9 @@ use pxpaste_media::stitch::{StitchDirection, StitchFrameStatus, StitchUpdate};
 use raw_window_handle::RawWindowHandle;
 use tracing::{error, info, warn};
 
-use crate::dashboard::{view_dashboard, DashboardMessage, DashboardState, DashboardTab};
+use crate::dashboard::{
+    view_dashboard, DashboardMessage, DashboardState, DashboardTab, DEVELOPER_PROFILE_URL,
+};
 use crate::dock::{view_dock, DockMessage};
 use crate::hotkeys::{HotkeyAction, NativeHotkeys};
 use crate::i18n::tr;
@@ -1801,6 +1803,23 @@ impl DesktopApp {
             }
             DashboardMessage::Refresh => {
                 self.refresh_open_dashboard();
+                Task::none()
+            }
+            DashboardMessage::OpenDeveloperProfile => {
+                if let Err(error) = self.state.platform.open_url(DEVELOPER_PROFILE_URL) {
+                    let lang = self.state.settings.read().language.clone();
+                    set_toast(
+                        self,
+                        format!(
+                            "{} · {error}",
+                            tr(
+                                &lang,
+                                "无法打开开发者主页",
+                                "Could not open the developer profile"
+                            )
+                        ),
+                    );
+                }
                 Task::none()
             }
             DashboardMessage::QuickToggleLanguage => self.update(Message::ToggleLanguage),

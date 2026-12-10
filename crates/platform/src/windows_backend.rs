@@ -8,7 +8,7 @@ use pxpaste_core::document::{MonitorSnapshot, RgbaImage, WindowCandidate};
 use pxpaste_core::geometry::{LogicalRect, MonitorInfo, MonitorRotation, PhysicalRect};
 use pxpaste_media::ocr::OcrResult;
 use tracing::{debug, warn};
-use windows::core::{w, PWSTR};
+use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     GlobalFree, BOOL, COLORREF, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT, WPARAM,
 };
@@ -32,7 +32,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
@@ -51,7 +52,7 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
 };
-use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows::Win32::UI::Shell::{DragQueryFileW, ShellExecuteW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
@@ -59,7 +60,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPos, WindowFromPoint, GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA,
     MONITORINFOF_PRIMARY, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    SWP_SHOWWINDOW, SW_SHOWNORMAL, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT,
 };
 
@@ -915,6 +916,34 @@ impl PlatformBackend for WindowsBackend {
             if IsWindowVisible(hwnd).as_bool() {
                 let _ = SetForegroundWindow(hwnd);
             }
+        }
+    }
+
+    fn open_url(&self, url: &str) -> PlatformResult<()> {
+        let url = HSTRING::from(url);
+        // SAFETY: ShellExecute receives a valid, null-terminated URL. Balance COM initialization
+        // only if this call added a reference to the thread's apartment.
+        let result = unsafe {
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let result = ShellExecuteW(
+                HWND::default(),
+                w!("open"),
+                &url,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+            if com.is_ok() {
+                CoUninitialize();
+            }
+            result.0 as isize
+        };
+        if result > 32 {
+            Ok(())
+        } else {
+            Err(PlatformError::WindowOp(format!(
+                "ShellExecuteW error {result}"
+            )))
         }
     }
 

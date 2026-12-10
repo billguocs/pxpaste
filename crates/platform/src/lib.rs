@@ -133,6 +133,11 @@ pub trait PlatformBackend: Send + Sync {
     /// Restores focus to a previously saved foreground window handle.
     fn restore_foreground_window(&self, handle: u64);
 
+    /// Opens a web link with the system's default application.
+    fn open_url(&self, _url: &str) -> PlatformResult<()> {
+        Err(PlatformError::Unsupported("opening web links".into()))
+    }
+
     /// Toggles OS-level mouse click-through on a native window handle (HWND on Windows).
     fn set_window_click_through(&self, native_handle: isize, enabled: bool) -> PlatformResult<()>;
 

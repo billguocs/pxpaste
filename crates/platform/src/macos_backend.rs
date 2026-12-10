@@ -11,7 +11,7 @@ use objc2::AnyThread;
 // Retain the existing AppKit speech backend for this release.
 #[allow(deprecated)]
 use objc2_app_kit::NSSpeechSynthesizer;
-use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString};
+use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSWorkspace};
 use objc2_foundation::{NSData, NSString, NSURL};
 use pxpaste_core::document::{MonitorSnapshot, RgbaImage, WindowCandidate};
 use pxpaste_core::geometry::{LogicalRect, MonitorInfo, MonitorRotation, PhysicalRect};
@@ -236,6 +236,18 @@ impl PlatformBackend for MacOsBackend {
     }
 
     fn restore_foreground_window(&self, _handle: u64) {}
+
+    fn open_url(&self, url: &str) -> PlatformResult<()> {
+        let url = NSURL::URLWithString(&NSString::from_str(url))
+            .ok_or_else(|| PlatformError::WindowOp("invalid URL".into()))?;
+        if NSWorkspace::sharedWorkspace().openURL(&url) {
+            Ok(())
+        } else {
+            Err(PlatformError::WindowOp(
+                "the system could not open the URL".into(),
+            ))
+        }
+    }
 
     fn set_window_click_through(
         &self,
