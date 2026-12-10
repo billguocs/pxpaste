@@ -59,7 +59,8 @@ use raw_window_handle::RawWindowHandle;
 use tracing::{error, info, warn};
 
 use crate::dashboard::{
-    view_dashboard, DashboardMessage, DashboardState, DashboardTab, DEVELOPER_PROFILE_URL,
+    history_scroll_id, view_dashboard, DashboardMessage, DashboardState, DashboardTab,
+    DEVELOPER_PROFILE_URL,
 };
 use crate::dock::{view_dock, DockMessage};
 use crate::hotkeys::{HotkeyAction, NativeHotkeys};
@@ -81,6 +82,16 @@ struct StartupOptions {
     auto_capture: bool,
     auto_pin_clipboard: bool,
     auto_dashboard: bool,
+}
+
+fn scroll_history_to(fraction: f32) -> Task<Message> {
+    operation::snap_to(
+        history_scroll_id(),
+        operation::RelativeOffset {
+            x: 0.0,
+            y: fraction,
+        },
+    )
 }
 
 fn parse_startup_options(args: &[String]) -> StartupOptions {
@@ -155,7 +166,11 @@ enum Message {
     },
     RequestOverlaySaveAs,
     OverlaySavePathPicked(Option<PathBuf>),
-    CommitFinished(Result<CommitCaptureOutcome, String>),
+    CommitFinished {
+        action: CommitAction,
+        result: Result<CommitCaptureOutcome, String>,
+    },
+    CaptureCopyFeedbackTick,
     CancelCapture,
 
     // Pin windows
@@ -235,6 +250,7 @@ struct DesktopApp {
     hovered_pin_window: Option<window::Id>,
     live_pin_in_flight: bool,
     committing: bool,
+    capture_copy_feedback_at: Option<Instant>,
 }
 
 impl DesktopApp {
@@ -285,6 +301,7 @@ impl DesktopApp {
             hovered_pin_window: None,
             live_pin_in_flight: false,
             committing: false,
+            capture_copy_feedback_at: None,
         };
 
         let mut boot_tasks: Vec<Task<Message>> = Vec::new();
@@ -357,10 +374,14 @@ impl DesktopApp {
             }));
         }
 
-        // Keyboard subscription active whenever overlay, longshot, or any pin window is open
+        // Observe only unhandled key events; keep the subscription off when idle.
+        let history_active = self.dashboard_window_id.is_some_and(|id| {
+            matches!(self.windows.get(&id), Some(WindowKind::Dashboard(d)) if d.active_tab == DashboardTab::History)
+        });
         if self.overlay_window_id.is_some()
             || self.longshot_window_id.is_some()
             || !self.pin_windows.is_empty()
+            || history_active
         {
             subs.push(event::listen_with(|event, status, win_id| {
                 match (event, status) {
@@ -395,6 +416,12 @@ impl DesktopApp {
         // Longshot auto-scroll timer
         if self.auto_scrolling_longshot().is_some() {
             subs.push(time::every(Duration::from_millis(420)).map(|_| Message::LongshotAutoTick));
+        }
+
+        if self.capture_copy_feedback_at.is_some() {
+            subs.push(
+                time::every(Duration::from_millis(250)).map(|_| Message::CaptureCopyFeedbackTick),
+            );
         }
 
         // Recorder playback timer
@@ -673,7 +700,8 @@ impl DesktopApp {
         let groups = storage.list_pin_groups().unwrap_or_default();
         let pins = storage.list_pins(true).unwrap_or_default();
         let history = storage
-            .list_history(settings.capture_history_limit.get() as usize)
+            // The cleanup target is not a visibility cap: filter across retained history.
+            .list_history(i64::MAX as usize)
             .unwrap_or_default();
         let reg_hist = storage.list_region_history(20).unwrap_or_default();
         drop(storage);
@@ -717,8 +745,7 @@ impl DesktopApp {
             existing.settings = fresh.settings;
             existing.groups = fresh.groups;
             existing.pins = fresh.pins;
-            existing.history = fresh.history;
-            existing.history_page = existing.history_page.min(existing.history_page_count() - 1);
+            existing.replace_history(fresh.history);
             existing.history_thumbs.clear();
             existing.visible_windows = fresh.visible_windows;
             existing.region_history = fresh.region_history;
@@ -807,7 +834,7 @@ impl DesktopApp {
                 rx.await
                     .unwrap_or_else(|_| Err("commit worker cancelled".to_string()))
             },
-            Message::CommitFinished,
+            move |result| Message::CommitFinished { action, result },
         );
 
         Task::batch([close_task, commit_task])
@@ -936,6 +963,12 @@ impl DesktopApp {
             OverlayMessage::Redo => {
                 if let Some(ov) = self.active_overlay_mut() {
                     ov.annotations.redo();
+                }
+                Task::none()
+            }
+            OverlayMessage::ToggleMoreActions => {
+                if let Some(ov) = self.active_overlay_mut() {
+                    ov.show_more_actions = !ov.show_more_actions;
                 }
                 Task::none()
             }
@@ -1796,9 +1829,31 @@ impl DesktopApp {
             }
             DashboardMessage::SelectHistoryPage(page) => {
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
-                    d.history_page = page.min(d.history_page_count() - 1);
+                    d.select_history_page(page);
                 }
                 self.refresh_history_thumbs(win_id);
+                scroll_history_to(0.0)
+            }
+            DashboardMessage::HistoryDateChanged(date) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.set_history_date(date);
+                    d.toast = None;
+                }
+                self.refresh_history_thumbs(win_id);
+                scroll_history_to(0.0)
+            }
+            DashboardMessage::HistoryKindChanged(kind) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.set_history_kind(kind);
+                    d.toast = None;
+                }
+                self.refresh_history_thumbs(win_id);
+                scroll_history_to(0.0)
+            }
+            DashboardMessage::SelectHistoryEntry(id) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.select_history_entry(&id);
+                }
                 Task::none()
             }
             DashboardMessage::Refresh => {
@@ -1929,8 +1984,15 @@ impl DesktopApp {
                 Task::none()
             }
             DashboardMessage::CopyDoc(did) => {
-                let _ = ops::copy_document_to_clipboard(&self.state, &did);
-                set_toast(self, "Copied image".into());
+                let lang = self.state.settings.read().language.clone();
+                let notice = match ops::copy_document_to_clipboard(&self.state, &did) {
+                    Ok(()) => tr(&lang, "已复制截图", "Capture copied").to_string(),
+                    Err(error) => format!(
+                        "{} · {error}",
+                        tr(&lang, "复制截图失败", "Could not copy capture")
+                    ),
+                };
+                set_toast(self, notice);
                 Task::none()
             }
             DashboardMessage::SaveDoc(did) => Task::perform(
@@ -1950,8 +2012,19 @@ impl DesktopApp {
                 move |p| Message::DashboardSavePathPicked(did.clone(), p),
             ),
             DashboardMessage::DeleteHistory(hid) => {
-                let _ = self.state.storage.lock().delete_history_entry(&hid);
-                self.refresh_open_dashboard();
+                let result = self.state.storage.lock().delete_history_entry(&hid);
+                let lang = self.state.settings.read().language.clone();
+                match result {
+                    Ok(0) => {}
+                    Ok(_) => {
+                        self.refresh_open_dashboard();
+                        set_toast(
+                            self,
+                            tr(&lang, "已移除，可撤销。", "Removed. You can undo this.").into(),
+                        );
+                    }
+                    Err(error) => set_toast(self, error.to_string()),
+                }
                 Task::none()
             }
 
@@ -2549,6 +2622,118 @@ impl DesktopApp {
             DashboardMessage::CaptureHistoryLimitChanged(input) => {
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
                     d.capture_history_limit_input = input;
+                    d.history_cleanup_preview = None;
+                }
+                Task::none()
+            }
+            DashboardMessage::PreviewHistoryCleanup => {
+                let Some(WindowKind::Dashboard(d)) = self.windows.get(&win_id) else {
+                    return Task::none();
+                };
+                if d.history_cleanup_running {
+                    return Task::none();
+                }
+                let Ok(limit) = d.capture_history_limit_input.trim().parse() else {
+                    return Task::none();
+                };
+                let lang = d.settings.language.clone();
+                let result = self.state.storage.lock().plan_history_cleanup(limit);
+                match result {
+                    Ok(plan) if plan.removed_count() == 0 => {
+                        set_toast(
+                            self,
+                            tr(&lang, "没有需要清理的记录。", "No entries to clean up.").into(),
+                        );
+                    }
+                    Ok(plan) => {
+                        if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                            d.history_cleanup_preview = Some(plan);
+                            d.toast = None;
+                        }
+                    }
+                    Err(error) => set_toast(self, error.to_string()),
+                }
+                Task::none()
+            }
+            DashboardMessage::CancelHistoryCleanup => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.history_cleanup_preview = None;
+                }
+                Task::none()
+            }
+            DashboardMessage::ConfirmHistoryCleanup => {
+                let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) else {
+                    return Task::none();
+                };
+                let Some(plan) = d.history_cleanup_preview.take() else {
+                    return Task::none();
+                };
+                d.history_cleanup_running = true;
+                let state = Arc::clone(&self.state);
+                Task::perform(
+                    async move {
+                        let (tx, rx) = iced::futures::channel::oneshot::channel();
+                        std::thread::spawn(move || {
+                            let result = state
+                                .storage
+                                .lock()
+                                .backup_and_cleanup_history(&plan)
+                                .map(|path| (plan.removed_count(), path))
+                                .map_err(|error| error.to_string());
+                            let _ = tx.send(result);
+                        });
+                        rx.await
+                            .unwrap_or_else(|_| Err("History cleanup interrupted".into()))
+                    },
+                    move |result| {
+                        Message::Dashboard(win_id, DashboardMessage::HistoryCleanupFinished(result))
+                    },
+                )
+            }
+            DashboardMessage::HistoryCleanupFinished(result) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.history_cleanup_running = false;
+                }
+                let lang = self.state.settings.read().language.clone();
+                match result {
+                    Ok((count, path)) => {
+                        self.refresh_open_dashboard();
+                        set_toast(
+                            self,
+                            if crate::i18n::is_en(&lang) {
+                                format!(
+                                    "Moved {count} entries out of history. Backup: {}",
+                                    path.display()
+                                )
+                            } else {
+                                format!("已移除 {count} 条，可撤销。备份：{}", path.display())
+                            },
+                        );
+                    }
+                    Err(error) => set_toast(self, error),
+                }
+                Task::none()
+            }
+            DashboardMessage::UndoHistoryRemoval => {
+                let lang = self.state.settings.read().language.clone();
+                let result = self.state.storage.lock().undo_history_removal();
+                match result {
+                    Ok(0) => set_toast(
+                        self,
+                        tr(&lang, "没有可撤销的移除。", "Nothing to undo.").into(),
+                    ),
+                    Ok(count) => {
+                        self.refresh_open_dashboard();
+                        set_toast(
+                            self,
+                            if crate::i18n::is_en(&lang) {
+                                format!("Restored {count} history entries.")
+                            } else {
+                                format!("已恢复 {count} 条截图历史。")
+                            },
+                        );
+                    }
+                    Err(error) => set_toast(self, error.to_string()),
                 }
                 Task::none()
             }
@@ -2813,10 +2998,39 @@ impl DesktopApp {
             }
 
             Message::CaptureWorkerFinished { generation, result } => {
+                if generation != self.state.current_capture_generation() {
+                    info!(generation, "discarded stale capture result");
+                    return Task::none();
+                }
                 let bundle = match result {
                     Ok(b) => b,
                     Err(err) => {
                         warn!(error = %err, "desktop capture failed");
+                        if matches!(
+                            self.state.platform.permissions().screen_recording,
+                            pxpaste_platform::PermissionState::Denied
+                                | pxpaste_platform::PermissionState::NotDetermined
+                        ) {
+                            // Bring the existing permission control to the user instead
+                            // of making a newly installed capture shortcut seem broken.
+                            let task = self.update(Message::OpenDashboard);
+                            if let Some(WindowKind::Dashboard(d)) = self
+                                .dashboard_window_id
+                                .and_then(|id| self.windows.get_mut(&id))
+                            {
+                                d.active_tab = DashboardTab::Overview;
+                                let lang = &d.settings.language;
+                                d.toast = Some(
+                                    tr(
+                                        lang,
+                                        "截图需要录屏权限。请在下方申请权限，允许 PxPaste 后再试。",
+                                        "Capture requires Screen Recording access. Use Request Permission below, allow PxPaste, then try again.",
+                                    )
+                                    .into(),
+                                );
+                            }
+                            return task;
+                        }
                         return Task::none();
                     }
                 };
@@ -2981,11 +3195,17 @@ impl DesktopApp {
 
             Message::OverlaySavePathPicked(None) => Task::none(),
 
-            Message::CommitFinished(res) => {
+            Message::CommitFinished { action, result } => {
                 self.committing = false;
-                match res {
+                match result {
                     Ok(outcome) => {
                         self.refresh_open_dashboard();
+                        if action == CommitAction::Copy {
+                            if let Some(tray) = &self.tray {
+                                tray.set_capture_copy_feedback(true);
+                                self.capture_copy_feedback_at = Some(Instant::now());
+                            }
+                        }
                         if let Some(pin) = outcome.pin {
                             let t = self.open_pin_window(pin);
                             self.prune_unused_memory();
@@ -3006,6 +3226,19 @@ impl DesktopApp {
                                 d.toast = Some(format!("Capture failed: {err}"));
                             }
                         }
+                    }
+                }
+                Task::none()
+            }
+
+            Message::CaptureCopyFeedbackTick => {
+                if self
+                    .capture_copy_feedback_at
+                    .is_some_and(|started| started.elapsed() >= Duration::from_millis(1_250))
+                {
+                    self.capture_copy_feedback_at = None;
+                    if let Some(tray) = &self.tray {
+                        tray.set_capture_copy_feedback(false);
                     }
                 }
                 Task::none()
@@ -3839,6 +4072,11 @@ impl DesktopApp {
                 if self.overlay_window_id.is_some() {
                     return self.handle_overlay_key(key, modifiers);
                 }
+                if self.dashboard_window_id == Some(win_id)
+                    && matches!(self.windows.get(&win_id), Some(WindowKind::Dashboard(d)) if d.active_tab == DashboardTab::History)
+                {
+                    return self.handle_history_key(win_id, key, modifiers, repeat);
+                }
                 if self.longshot_window_id == Some(win_id) && !repeat {
                     match key.as_ref() {
                         keyboard::Key::Named(keyboard::key::Named::Space) => {
@@ -3996,6 +4234,51 @@ impl DesktopApp {
         )
     }
 
+    fn handle_history_key(
+        &mut self,
+        win_id: window::Id,
+        key: keyboard::Key,
+        modifiers: keyboard::Modifiers,
+        repeat: bool,
+    ) -> Task<Message> {
+        use keyboard::key::Named;
+        let Some(WindowKind::Dashboard(dashboard)) = self.windows.get_mut(&win_id) else {
+            return Task::none();
+        };
+        match key.as_ref() {
+            keyboard::Key::Named(Named::ArrowUp | Named::ArrowDown) if modifiers.is_empty() => {
+                let page = dashboard.history_page;
+                dashboard.move_history_selection(matches!(
+                    key.as_ref(),
+                    keyboard::Key::Named(Named::ArrowDown)
+                ));
+                let refresh = page != dashboard.history_page;
+                let fraction = dashboard.history_scroll_fraction();
+                if refresh {
+                    self.refresh_history_thumbs(win_id);
+                }
+                scroll_history_to(fraction)
+            }
+            keyboard::Key::Named(Named::Enter) if !repeat && modifiers.is_empty() => {
+                let doc = dashboard
+                    .selected_history_entry()
+                    .map(|h| h.document_id.clone());
+                doc.map_or_else(Task::none, |did| {
+                    self.handle_dashboard_message(win_id, DashboardMessage::CopyDoc(did))
+                })
+            }
+            keyboard::Key::Character("c" | "C") if !repeat && modifiers.command() => {
+                let doc = dashboard
+                    .selected_history_entry()
+                    .map(|h| h.document_id.clone());
+                doc.map_or_else(Task::none, |did| {
+                    self.handle_dashboard_message(win_id, DashboardMessage::CopyDoc(did))
+                })
+            }
+            _ => Task::none(),
+        }
+    }
+
     fn handle_overlay_key(
         &mut self,
         key: keyboard::Key,
@@ -4069,7 +4352,10 @@ impl DesktopApp {
                     .active_overlay()
                     .and_then(|ov| ov.sampled_color_string())
                 {
-                    let _ = self.state.platform.clipboard_write_text(&color_str);
+                    if let Err(err) = self.state.platform.clipboard_write_text(&color_str) {
+                        warn!(error = %err, "failed to copy sampled color");
+                        return Task::none();
+                    }
                     if let Some(ov) = self.active_overlay_mut() {
                         let msg = if ov.is_en() {
                             format!("Copied {color_str}")

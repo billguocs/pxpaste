@@ -86,7 +86,6 @@ pub fn get_diagnostics(state: &AppState) -> DiagnosticsSnapshot {
 pub fn save_settings(state: &AppState, mut settings: AppSettings) -> Result<AppSettings, String> {
     settings.language = normalize_language(&settings.language);
     settings.theme_mode = normalize_theme_mode(&settings.theme_mode);
-    // Keep the database and in-memory limit in sync with concurrent capture writes.
     let mut storage = state.storage.lock();
     storage
         .save_settings(&settings)

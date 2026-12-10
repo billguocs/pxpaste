@@ -87,6 +87,7 @@ pub enum OverlayMessage {
     InlineTextCancel,
     Undo,
     Redo,
+    ToggleMoreActions,
     ActionLongshot,
     ActionRecord,
     ActionPin,
@@ -103,6 +104,7 @@ pub struct OverlayViewState {
     pub physical_bounds: PhysicalRect,
     pub viewport_size: Size,
     pub capture_and_copy: bool,
+    pub show_more_actions: bool,
     pub language: String,
     pub monitors: Vec<FrozenMonitorLayer>,
     pub session: Arc<CaptureSession>,
@@ -174,6 +176,7 @@ impl OverlayViewState {
                 session.virtual_bounds.height.max(1.0) as f32,
             ),
             capture_and_copy,
+            show_more_actions: false,
             language,
             monitors,
             start_point: PointF64::new(session.virtual_bounds.x, session.virtual_bounds.y),
@@ -660,25 +663,56 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
             });
         } else {
             ui.fill_rectangle(Point::ORIGIN, bounds.size(), dim);
-            let hint = if self.state.is_en() {
-                "Drag to select · Click to capture window · C copy color · Esc/Right-click cancel"
-            } else {
-                "拖动框选区域 · 单击捕获窗口 · C 取色 · 右键或 Esc 取消"
+        }
+
+        // Keep the first step visible even when window snapping highlights a candidate.
+        if self.state.effective_selection_bounds().is_none()
+            && self.state.drag_mode == DragMode::None
+            && self.state.polygon_points.is_empty()
+        {
+            let hint = match (self.state.is_en(), self.state.capture_and_copy) {
+                (true, true) => "Drag, then release to copy · Esc cancels",
+                (true, false) => "Drag to select · Enter copies · Esc cancels",
+                (false, true) => "拖动框选，松开即复制 · Esc 取消",
+                (false, false) => "拖动框选 · Enter 复制 · Esc 取消",
             };
-            let hint_w = (hint.chars().count() as f32 * 9.5 + 28.0).min(bounds.width - 24.0);
-            let hint_x = ((bounds.width - hint_w) * 0.5).max(12.0);
-            ui.fill_rectangle(
-                Point::new(hint_x, 18.0),
-                Size::new(hint_w, 28.0),
-                Color::from_rgba8(15, 23, 42, 0.9),
-            );
-            ui.fill_text(canvas::Text {
-                content: hint.to_string(),
-                position: Point::new(hint_x + 14.0, 24.0),
-                color: Color::from_rgb8(241, 245, 249),
-                size: iced::Pixels(13.0),
-                ..canvas::Text::default()
-            });
+            let hint_area = self
+                .state
+                .cursor_logical
+                .and_then(|pt| {
+                    self.state
+                        .monitors
+                        .iter()
+                        .find(|layer| layer.monitor.logical_bounds.contains_point(pt))
+                })
+                .or_else(|| {
+                    self.state
+                        .monitors
+                        .iter()
+                        .find(|layer| layer.monitor.is_primary)
+                })
+                .map(|layer| {
+                    self.state
+                        .logical_rect_to_local(layer.monitor.logical_bounds, bounds)
+                })
+                .unwrap_or_else(|| Rectangle::with_size(bounds.size()));
+            let hint_w = (hint.chars().count() as f32 * 9.5 + 28.0).min(hint_area.width - 24.0);
+            if hint_w > 0.0 {
+                let hint_x = hint_area.x + ((hint_area.width - hint_w) * 0.5).max(12.0);
+                let hint_y = hint_area.y + 18.0;
+                ui.fill_rectangle(
+                    Point::new(hint_x, hint_y),
+                    Size::new(hint_w, 28.0),
+                    Color::from_rgba8(15, 23, 42, 0.9),
+                );
+                ui.fill_text(canvas::Text {
+                    content: hint.to_string(),
+                    position: Point::new(hint_x + 14.0, hint_y + 6.0),
+                    color: Color::from_rgb8(241, 245, 249),
+                    size: iced::Pixels(13.0),
+                    ..canvas::Text::default()
+                });
+            }
         }
 
         // Polygon selection vertices & outline
@@ -803,9 +837,9 @@ pub fn view_overlay(state: &OverlayViewState) -> Element<'_, OverlayMessage> {
             let local_sel = state.logical_rect_to_local(sel_bounds, vp);
             let toolbar = build_floating_toolbar(state);
 
-            // Estimated compact 2-row toolbar dimensions for viewport clamping
+            // Estimated toolbar dimensions for viewport clamping.
             let tb_w = 720.0_f32;
-            let tb_h = 72.0_f32;
+            let tb_h = if state.show_more_actions { 126.0 } else { 96.0 };
             let left = (local_sel.x + local_sel.width - tb_w)
                 .clamp(10.0, (state.viewport_size.width - tb_w - 10.0).max(10.0));
             let mut top = local_sel.y + local_sel.height + 10.0;
@@ -920,7 +954,7 @@ fn build_floating_toolbar(state: &OverlayViewState) -> Element<'_, OverlayMessag
         OverlayMessage::OpenWatermarkPrompt,
     ));
 
-    // Bottom row: color swatches + stroke width + undo/redo + Pin/Save/Copy/Cancel
+    // Annotation options: colors, stroke width, undo and redo.
     let mut bottom_row = row![].spacing(5).align_y(Alignment::Center);
     for (idx, col) in PALETTE.iter().enumerate() {
         let is_active = idx == state.active_color_idx;
@@ -985,47 +1019,77 @@ fn build_floating_toolbar(state: &OverlayViewState) -> Element<'_, OverlayMessag
     };
 
     bottom_row = bottom_row.push(undo_btn).push(redo_btn);
-    bottom_row = bottom_row.push(Space::new().width(Length::Fixed(14.0)));
-
-    bottom_row = bottom_row
-        .push(tool_button(
-            if en { "Long" } else { "长截图" },
+    let actions = row![
+        tool_button(
+            if en {
+                "Copy (Enter)"
+            } else {
+                "复制（Enter）"
+            },
             false,
-            false,
-            OverlayMessage::ActionLongshot,
-        ))
-        .push(tool_button(
-            if en { "Rec" } else { "录屏" },
-            false,
-            false,
-            OverlayMessage::ActionRecord,
-        ))
-        .push(tool_button(
+            true,
+            OverlayMessage::ActionCopy,
+        ),
+        tool_button(
             if en { "Pin" } else { "贴图" },
             false,
             false,
             OverlayMessage::ActionPin,
-        ))
-        .push(tool_button(
+        ),
+        tool_button(
             if en { "Save" } else { "保存" },
             false,
             false,
             OverlayMessage::ActionSave,
-        ))
-        .push(tool_button(
-            if en { "✓ Copy" } else { "✓ 复制" },
+        ),
+        tool_button(
+            match (en, state.show_more_actions) {
+                (true, true) => "Less",
+                (true, false) => "More",
+                (false, true) => "收起",
+                (false, false) => "更多",
+            },
+            state.show_more_actions,
             false,
-            true,
-            OverlayMessage::ActionCopy,
-        ))
-        .push(
-            button(text("✕").size(12))
-                .padding([4, 8])
-                .on_press(OverlayMessage::ActionCancel)
-                .style(toolbar_btn_style(false, false, true)),
-        );
+            OverlayMessage::ToggleMoreActions,
+        ),
+        button(
+            text(if en {
+                "Cancel (Esc)"
+            } else {
+                "取消（Esc）"
+            })
+            .size(12)
+        )
+        .padding([4, 8])
+        .on_press(OverlayMessage::ActionCancel)
+        .style(toolbar_btn_style(false, false, true)),
+    ]
+    .spacing(5)
+    .align_y(Alignment::Center);
 
-    container(column![top_row, bottom_row].spacing(5))
+    let mut toolbar = column![actions, top_row, bottom_row].spacing(5);
+    if state.show_more_actions {
+        toolbar = toolbar.push(
+            row![
+                tool_button(
+                    if en { "Long screenshot" } else { "长截图" },
+                    false,
+                    false,
+                    OverlayMessage::ActionLongshot,
+                ),
+                tool_button(
+                    if en { "Screen recording" } else { "录屏" },
+                    false,
+                    false,
+                    OverlayMessage::ActionRecord,
+                ),
+            ]
+            .spacing(5),
+        );
+    }
+
+    container(toolbar)
         .padding([7, 10])
         .style(|_theme| container::Style {
             background: Some(Background::Color(Color::from_rgba8(15, 23, 42, 0.94))),

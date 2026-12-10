@@ -108,9 +108,6 @@ impl AppState {
 
         let storage = Storage::open(&data_dir).map_err(|e| e.to_string())?;
         let settings = storage.load_settings().map_err(|e| e.to_string())?;
-        storage
-            .trim_history(settings.capture_history_limit)
-            .map_err(|e| e.to_string())?;
         let orphan_blobs_cleaned = storage.gc_orphan_blobs().unwrap_or(0);
 
         Ok(Self {
@@ -186,9 +183,8 @@ impl AppState {
     }
 
     pub fn record_capture_history(&self, entry: &HistoryEntry) {
-        let mut storage = self.storage.lock();
-        let limit = self.settings.read().capture_history_limit;
-        if let Err(error) = storage.add_history_entry(entry, limit) {
+        let storage = self.storage.lock();
+        if let Err(error) = storage.add_history_entry(entry) {
             tracing::warn!(%error, "could not record capture history");
         }
     }

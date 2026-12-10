@@ -26,6 +26,19 @@ pub struct Storage {
     blobs_dir: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryCleanupPlan {
+    pub keep: NonZeroU32,
+    pub pinned_images: usize,
+    entry_ids: Vec<String>,
+}
+
+impl HistoryCleanupPlan {
+    pub fn removed_count(&self) -> usize {
+        self.entry_ids.len()
+    }
+}
+
 impl Storage {
     pub fn open(data_dir: impl AsRef<Path>) -> CoreResult<Self> {
         let root = data_dir.as_ref();
@@ -100,6 +113,18 @@ impl Storage {
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS history_entries_created_at ON history_entries(created_at);
+
+                CREATE TABLE IF NOT EXISTS history_trash (
+                    id TEXT PRIMARY KEY,
+                    batch_id TEXT NOT NULL,
+                    document_id TEXT NOT NULL,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    scale_factor REAL NOT NULL,
+                    action TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS history_trash_batch ON history_trash(batch_id);
 
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
@@ -468,12 +493,8 @@ impl Storage {
         })
     }
 
-    pub fn add_history_entry(&mut self, entry: &HistoryEntry, limit: NonZeroU32) -> CoreResult<()> {
-        let tx = self
-            .conn
-            .transaction()
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        tx
+    pub fn add_history_entry(&self, entry: &HistoryEntry) -> CoreResult<()> {
+        self.conn
             .execute(
                 r#"
                 INSERT INTO history_entries (id, document_id, width, height, scale_factor, action, created_at)
@@ -489,28 +510,159 @@ impl Storage {
                     entry.created_at.to_rfc3339(),
                 ],
             )
+            .map(|_| ())
+            .map_err(|e| CoreError::Storage(e.to_string()))
+    }
+
+    pub fn plan_history_cleanup(&self, keep: NonZeroU32) -> CoreResult<HistoryCleanupPlan> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                r#"
+                SELECT h.id, h.document_id,
+                    EXISTS (SELECT 1 FROM pins p WHERE p.document_id = h.document_id)
+                FROM history_entries h
+                ORDER BY h.created_at DESC, h.rowid DESC
+                LIMIT -1 OFFSET ?1
+                "#,
+            )
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Self::trim_history_rows(&tx, limit)?;
-        tx.commit().map_err(|e| CoreError::Storage(e.to_string()))
+        let rows = stmt
+            .query_map([i64::from(keep.get())], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            })
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut entry_ids = Vec::new();
+        let mut pinned = HashSet::new();
+        for row in rows {
+            let (id, document_id, is_pinned) =
+                row.map_err(|e| CoreError::Storage(e.to_string()))?;
+            entry_ids.push(id);
+            if is_pinned {
+                pinned.insert(document_id);
+            }
+        }
+        Ok(HistoryCleanupPlan {
+            keep,
+            pinned_images: pinned.len(),
+            entry_ids,
+        })
     }
 
-    pub fn trim_history(&self, limit: NonZeroU32) -> CoreResult<()> {
-        Self::trim_history_rows(&self.conn, limit)
+    /// Snapshot the database and its image blobs before moving a confirmed batch to trash.
+    /// A failed backup leaves the active history untouched.
+    pub fn backup_and_cleanup_history(&mut self, plan: &HistoryCleanupPlan) -> CoreResult<PathBuf> {
+        if plan.removed_count() == 0 || &self.plan_history_cleanup(plan.keep)? != plan {
+            return Err(CoreError::Storage(
+                "Capture history changed; preview cleanup again.".into(),
+            ));
+        }
+        let backup = self.backup_history_store()?;
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let batch_id = Uuid::new_v4().to_string();
+        for id in plan.entry_ids.iter().rev() {
+            Self::trash_history_row(&tx, id, &batch_id)?;
+        }
+        tx.commit().map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(backup)
     }
 
-    fn trim_history_rows(conn: &Connection, limit: NonZeroU32) -> CoreResult<()> {
+    fn backup_history_store(&self) -> CoreResult<PathBuf> {
+        let root = self.blobs_dir.with_file_name("history-backups");
+        fs::create_dir_all(&root)?;
+        let name = format!("{}-{}", Utc::now().format("%Y%m%d-%H%M%S"), Uuid::new_v4());
+        let pending = root.join(format!(".{name}.tmp"));
+        let completed = root.join(name);
+        fs::create_dir(&pending)?;
+        let result = (|| -> CoreResult<()> {
+            let database = pending.join("pxpaste.db");
+            let database = database
+                .to_str()
+                .ok_or_else(|| CoreError::Storage("Backup path is not valid UTF-8".into()))?;
+            self.conn
+                .execute("VACUUM INTO ?1", [database])
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            File::options().write(true).open(database)?.sync_all()?;
+            let backup_blobs = pending.join("blobs");
+            fs::create_dir(&backup_blobs)?;
+            let mut stmt = self
+                .conn
+                .prepare("SELECT DISTINCT blob_name FROM documents")
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            for name in rows {
+                let name = name.map_err(|e| CoreError::Storage(e.to_string()))?;
+                if !matches!(Path::new(&name).file_name(), Some(value) if value == std::ffi::OsStr::new(&name))
+                {
+                    return Err(CoreError::Storage(
+                        "Invalid image filename in backup".into(),
+                    ));
+                }
+                let target = backup_blobs.join(&name);
+                fs::copy(self.blobs_dir.join(&name), &target)?;
+                File::options().write(true).open(&target)?.sync_all()?;
+            }
+            fs::rename(&pending, &completed)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_dir_all(&pending);
+            return Err(error);
+        }
+        Ok(completed)
+    }
+
+    fn trash_history_row(conn: &Connection, entry_id: &str, batch_id: &str) -> CoreResult<usize> {
         conn.execute(
             r#"
-            DELETE FROM history_entries WHERE rowid IN (
-                SELECT rowid FROM history_entries
-                ORDER BY created_at DESC, rowid DESC
-                LIMIT -1 OFFSET ?1
-            )
+            INSERT INTO history_trash (id, batch_id, document_id, width, height, scale_factor, action, created_at)
+            SELECT id, ?2, document_id, width, height, scale_factor, action, created_at
+            FROM history_entries WHERE id = ?1
             "#,
-            params![i64::from(limit.get())],
+            params![entry_id, batch_id],
         )
-        .map(|_| ())
-        .map_err(|e| CoreError::Storage(e.to_string()))
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        conn.execute("DELETE FROM history_entries WHERE id = ?1", [entry_id])
+            .map_err(|e| CoreError::Storage(e.to_string()))
+    }
+
+    pub fn undo_history_removal(&mut self) -> CoreResult<usize> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let batch: Option<String> = tx
+            .query_row(
+                "SELECT batch_id FROM history_trash ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let Some(batch) = batch else { return Ok(0) };
+        let restored = tx
+            .execute(
+                r#"
+                INSERT INTO history_entries (id, document_id, width, height, scale_factor, action, created_at)
+                SELECT id, document_id, width, height, scale_factor, action, created_at
+                FROM history_trash WHERE batch_id = ?1 ORDER BY rowid
+                "#,
+                [&batch],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        tx.execute("DELETE FROM history_trash WHERE batch_id = ?1", [&batch])
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(restored)
     }
 
     pub fn list_history(&self, limit: usize) -> CoreResult<Vec<HistoryEntry>> {
@@ -550,14 +702,14 @@ impl Storage {
         Ok(out)
     }
 
-    pub fn delete_history_entry(&self, entry_id: &str) -> CoreResult<()> {
-        self.conn
-            .execute(
-                "DELETE FROM history_entries WHERE id = ?1",
-                params![entry_id],
-            )
+    pub fn delete_history_entry(&mut self, entry_id: &str) -> CoreResult<usize> {
+        let tx = self
+            .conn
+            .transaction()
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(())
+        let deleted = Self::trash_history_row(&tx, entry_id, &Uuid::new_v4().to_string())?;
+        tx.commit().map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(deleted)
     }
 
     pub fn add_region_history(&self, entry: &RegionHistoryEntry) -> CoreResult<()> {
@@ -653,7 +805,6 @@ impl Storage {
             params![raw],
         )
         .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Self::trim_history_rows(&tx, settings.capture_history_limit)?;
         tx.commit().map_err(|e| CoreError::Storage(e.to_string()))
     }
 
@@ -668,6 +819,8 @@ impl Storage {
                     SELECT document_id FROM pins WHERE document_id IS NOT NULL
                     UNION
                     SELECT document_id FROM history_entries
+                    UNION
+                    SELECT document_id FROM history_trash
                 )
                 "#,
                 [],
@@ -714,7 +867,7 @@ mod tests {
     }
 
     #[test]
-    fn capture_history_keeps_the_newest_entries_and_retains_pinned_images() {
+    fn history_only_moves_on_explicit_cleanup_and_can_be_restored_after_restart() {
         let dir = temp_data_dir("capture_history");
         let mut storage = Storage::open(&dir).unwrap();
         let mut old_settings = serde_json::to_value(AppSettings::default()).unwrap();
@@ -729,8 +882,6 @@ mod tests {
                 params![old_settings.to_string()],
             )
             .unwrap();
-        let mut settings = storage.load_settings().unwrap();
-        assert_eq!(settings.capture_history_limit.get(), 500);
 
         let new_document = || {
             ImageDocument::new(
@@ -741,9 +892,9 @@ mod tests {
             )
         };
         let pinned = new_document();
-        let expired = new_document();
+        let older = new_document();
         let recent = new_document();
-        for doc in [&pinned, &expired, &recent] {
+        for doc in [&pinned, &older, &recent] {
             storage.save_document(doc).unwrap();
         }
         let pin = PinItem::new_image(
@@ -759,50 +910,74 @@ mod tests {
         storage.upsert_pin(&pin).unwrap();
 
         let captured_at = Utc::now();
-        for index in 0..=500 {
+        let entry = |index: i64| {
             let doc = match index {
                 0 => &pinned,
-                1 => &expired,
+                1 => &older,
                 _ => &recent,
             };
-            storage
-                .add_history_entry(
-                    &HistoryEntry {
-                        id: index.to_string(),
-                        document_id: doc.id.clone(),
-                        width: 16,
-                        height: 12,
-                        scale_factor: 1.0,
-                        action: "copy".into(),
-                        created_at: captured_at,
-                    },
-                    settings.capture_history_limit,
-                )
-                .unwrap();
+            HistoryEntry {
+                id: index.to_string(),
+                document_id: doc.id.clone(),
+                width: 16,
+                height: 12,
+                scale_factor: 1.0,
+                action: "copy".into(),
+                created_at: captured_at + chrono::TimeDelta::seconds(index),
+            }
+        };
+        for index in 0..=500 {
+            storage.add_history_entry(&entry(index)).unwrap();
         }
-        let history = storage.list_history(1_000).unwrap();
-        assert_eq!(history.len(), 500);
-        assert_eq!(history.first().unwrap().id, "500");
-        assert_eq!(history.last().unwrap().id, "1");
-
-        settings.capture_history_limit = NonZeroU32::new(3).unwrap();
-        storage.save_settings(&settings).unwrap();
-        let ids: Vec<_> = storage
-            .list_history(1_000)
-            .unwrap()
-            .into_iter()
-            .map(|entry| entry.id)
-            .collect();
-        assert_eq!(ids, ["500", "499", "498"]);
+        drop(storage);
+        let mut storage = Storage::open(&dir).unwrap();
         assert_eq!(
             storage.load_settings().unwrap().capture_history_limit.get(),
-            3
+            500
         );
-        assert_eq!(storage.gc_orphan_blobs().unwrap(), 1);
-        assert!(storage.load_document(&pinned.id).is_ok());
-        assert!(storage.load_document(&recent.id).is_ok());
-        assert!(storage.load_document(&expired.id).is_err());
+        storage.gc_orphan_blobs().unwrap();
+        assert_eq!(storage.list_history(1_000).unwrap().len(), 501);
 
+        let mut settings = storage.load_settings().unwrap();
+        settings.capture_history_limit = NonZeroU32::new(3).unwrap();
+        storage.save_settings(&settings).unwrap();
+        assert_eq!(storage.list_history(1_000).unwrap().len(), 501);
+        let stale = storage
+            .plan_history_cleanup(settings.capture_history_limit)
+            .unwrap();
+        storage.add_history_entry(&entry(501)).unwrap();
+        assert!(storage.backup_and_cleanup_history(&stale).is_err());
+        assert_eq!(storage.list_history(1_000).unwrap().len(), 502);
+
+        let plan = storage
+            .plan_history_cleanup(settings.capture_history_limit)
+            .unwrap();
+        assert_eq!(plan.removed_count(), 499);
+        assert_eq!(plan.pinned_images, 1);
+
+        // A backup failure must not change active history.
+        let backup_root = dir.join("history-backups");
+        fs::write(&backup_root, b"not a folder").unwrap();
+        assert!(storage.backup_and_cleanup_history(&plan).is_err());
+        assert_eq!(storage.list_history(1_000).unwrap().len(), 502);
+        fs::remove_file(backup_root).unwrap();
+
+        let backup = storage.backup_and_cleanup_history(&plan).unwrap();
+        let restored_store = Storage::open(backup).unwrap();
+        assert_eq!(restored_store.list_history(1_000).unwrap().len(), 502);
+        assert!(restored_store.load_document(&older.id).is_ok());
+        drop(restored_store);
+        assert_eq!(storage.list_history(1_000).unwrap().len(), 3);
+        assert_eq!(storage.delete_history_entry("501").unwrap(), 1);
+        drop(storage);
+        let mut storage = Storage::open(&dir).unwrap();
+        assert_eq!(storage.gc_orphan_blobs().unwrap(), 0);
+        assert!(storage.load_document(&pinned.id).is_ok());
+        assert!(storage.load_document(&older.id).is_ok());
+        assert_eq!(storage.undo_history_removal().unwrap(), 1);
+        assert_eq!(storage.undo_history_removal().unwrap(), 499);
+        assert_eq!(storage.undo_history_removal().unwrap(), 0);
+        assert_eq!(storage.list_history(1_000).unwrap().len(), 502);
         drop(storage);
         let _ = fs::remove_dir_all(dir);
     }
