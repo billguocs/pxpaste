@@ -46,7 +46,7 @@ use pxpaste_core::settings::{normalize_language, normalize_theme_mode, AppSettin
 use pxpaste_core::sync::{
     apply_sync_envelope, extract_sync_envelope, merge_sync_envelopes, CloudSyncEnvelope,
 };
-use pxpaste_media::barcode::supported_barcode_formats;
+use pxpaste_media::barcode::{decode_barcode_file, supported_barcode_formats, DecodedBarcode};
 use pxpaste_media::exporters::{
     convert_formula, StructuredDocument, TableDocument, TranslationDocument,
 };
@@ -162,6 +162,7 @@ enum Message {
     PinHoverChanged(window::Id, bool),
     CloseHoveredPin,
     PinOcrFinished(window::Id, Result<OcrResult, String>),
+    PinBarcodesFinished(window::Id, Result<Vec<DecodedBarcode>, String>),
     PinSavePathPicked(window::Id, bool, Option<PathBuf>),
     PinFromClipboard,
     RestoreLastClosedPin,
@@ -178,16 +179,21 @@ enum Message {
     Dashboard(window::Id, DashboardMessage),
     DashboardSavePathPicked(String, Option<PathBuf>),
     DashboardStudioResult(String),
+    DashboardBarcodesFinished {
+        win_id: window::Id,
+        doc_id: Option<String>,
+        result: Option<Result<Vec<DecodedBarcode>, String>>,
+    },
 
     // Longshot
     StartLongshot(LogicalRect),
     LongshotStarted {
         region: LogicalRect,
-        target_hwnd: Option<u64>,
+        session_id: u64,
         result: Result<(StitchUpdate, RgbaImage), String>,
     },
     Longshot(window::Id, LongshotMessage),
-    LongshotStepFinished(Result<(StitchUpdate, RgbaImage), String>),
+    LongshotStepFinished(window::Id, Result<(StitchUpdate, RgbaImage), String>),
     LongshotAutoTick,
     LongshotSavePathPicked(String, Option<PathBuf>),
 
@@ -201,8 +207,10 @@ enum Message {
 
     // Global keyboard / lifecycle
     KeyPressed {
+        win_id: window::Id,
         key: keyboard::Key,
         modifiers: keyboard::Modifiers,
+        repeat: bool,
     },
     ToggleLanguage,
     ToggleTheme,
@@ -218,6 +226,7 @@ struct DesktopApp {
     dock_window_id: Option<window::Id>,
     dashboard_window_id: Option<window::Id>,
     longshot_window_id: Option<window::Id>,
+    longshot_starting: bool,
     recorder_window_id: Option<window::Id>,
     /// Separate mapping from persisted pin ID to active Iced `window::Id`.
     pin_windows: HashMap<String, window::Id>,
@@ -268,6 +277,7 @@ impl DesktopApp {
             dock_window_id: None,
             dashboard_window_id: None,
             longshot_window_id: None,
+            longshot_starting: false,
             recorder_window_id: None,
             pin_windows: HashMap::new(),
             hovered_pin_window: None,
@@ -350,11 +360,24 @@ impl DesktopApp {
             || self.longshot_window_id.is_some()
             || !self.pin_windows.is_empty()
         {
-            subs.push(keyboard::listen().filter_map(|ev| match ev {
-                keyboard::Event::KeyPressed { key, modifiers, .. } => {
-                    Some(Message::KeyPressed { key, modifiers })
+            subs.push(event::listen_with(|event, status, win_id| {
+                match (event, status) {
+                    (
+                        Event::Keyboard(keyboard::Event::KeyPressed {
+                            key,
+                            modifiers,
+                            repeat,
+                            ..
+                        }),
+                        event::Status::Ignored,
+                    ) => Some(Message::KeyPressed {
+                        win_id,
+                        key,
+                        modifiers,
+                        repeat,
+                    }),
+                    _ => None,
                 }
-                _ => None,
             }));
         }
 
@@ -368,12 +391,7 @@ impl DesktopApp {
         }
 
         // Longshot auto-scroll timer
-        let ls_auto = self
-            .longshot_window_id
-            .and_then(|id| self.windows.get(&id))
-            .map(|wk| matches!(wk, WindowKind::Longshot(ls) if ls.auto_scrolling))
-            .unwrap_or(false);
-        if ls_auto {
+        if self.auto_scrolling_longshot().is_some() {
             subs.push(time::every(Duration::from_millis(420)).map(|_| Message::LongshotAutoTick));
         }
 
@@ -490,9 +508,20 @@ impl DesktopApp {
     fn clear_hovered_pin_if(&mut self, win_id: window::Id) {
         if self.hovered_pin_window == Some(win_id) {
             self.hovered_pin_window = None;
-            if let Some(ref mut hk) = self.hotkeys {
-                hk.set_pin_escape_active(false);
-            }
+            self.sync_context_escape();
+        }
+    }
+
+    fn auto_scrolling_longshot(&self) -> Option<window::Id> {
+        self.longshot_window_id.filter(|id| {
+            matches!(self.windows.get(id), Some(WindowKind::Longshot(ls)) if ls.auto_scrolling)
+        })
+    }
+
+    fn sync_context_escape(&mut self) {
+        let active = self.hovered_pin_window.is_some() || self.auto_scrolling_longshot().is_some();
+        if let Some(hotkeys) = &mut self.hotkeys {
+            hotkeys.set_context_escape_active(active);
         }
     }
 
@@ -695,7 +724,15 @@ impl DesktopApp {
             existing.region_history = fresh.region_history;
             existing.recoverable_recs = fresh.recoverable_recs;
             existing.recording_active = fresh.recording_active;
-            if existing.selected_doc_id.is_empty() {
+            if !existing
+                .history
+                .iter()
+                .any(|entry| entry.document_id == existing.selected_doc_id)
+            {
+                if existing.selected_doc_id != fresh.selected_doc_id {
+                    existing.barcodes.clear();
+                    existing.barcode_status = None;
+                }
                 existing.selected_doc_id = fresh.selected_doc_id;
             }
         }
@@ -1473,28 +1510,21 @@ impl DesktopApp {
             }
             PinMessage::ScanBarcodes => {
                 pv.menu_open = false;
-                if let Some(did) = doc_id {
-                    if let Ok(codes) = ops::decode_document_barcodes(&self.state, &did) {
-                        if let Some(first) = codes.first() {
-                            let all = codes
-                                .iter()
-                                .map(|c| c.text.as_str())
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            let _ = self.state.platform.clipboard_write_text(&all);
-                            pv.show_hud(format!(
-                                "{}: {}",
-                                first.format,
-                                first.text.chars().take(26).collect::<String>()
-                            ));
-                        } else {
-                            let msg =
-                                tr(&pv.language, "未识别到条码", "No barcode found").to_string();
-                            pv.show_hud(msg);
-                        }
-                    }
+                if pv.barcode_scanning {
+                    return Task::none();
                 }
-                Task::none()
+                let Some(did) = doc_id else {
+                    return Task::none();
+                };
+                pv.barcode_scanning = true;
+                pv.show_hud(tr(&pv.language, "正在扫描条码…", "Scanning barcodes…").to_string());
+                let state = Arc::clone(&self.state);
+                Task::perform(
+                    scan_barcodes_in_background(move || {
+                        ops::decode_document_barcodes(&state, &did)
+                    }),
+                    move |result| Message::PinBarcodesFinished(win_id, result),
+                )
             }
             PinMessage::Undo => {
                 if let Some(did) = doc_id {
@@ -1910,6 +1940,10 @@ impl DesktopApp {
             // Studio handlers
             DashboardMessage::SelectStudioDoc(did) => {
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    if d.selected_doc_id != did {
+                        d.barcodes.clear();
+                        d.barcode_status = None;
+                    }
                     d.selected_doc_id = did;
                 }
                 Task::none()
@@ -1999,19 +2033,47 @@ impl DesktopApp {
                     Message::DashboardStudioResult,
                 )
             }
-            DashboardMessage::ScanBarcodes => {
-                let doc_id = match self.windows.get(&win_id) {
-                    Some(WindowKind::Dashboard(d)) => d.selected_doc_id.clone(),
-                    _ => return Task::none(),
+            DashboardMessage::ScanBarcodes | DashboardMessage::ScanBarcodeFile => {
+                let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) else {
+                    return Task::none();
                 };
-                if let Ok(codes) = ops::decode_document_barcodes(&self.state, &doc_id) {
-                    let count = codes.len();
-                    if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
-                        d.barcodes = codes;
-                    }
-                    set_toast(self, format!("Detected {count} barcode(s)"));
+                if d.barcode_scanning {
+                    return Task::none();
                 }
-                Task::none()
+                let doc_id = (matches!(msg, DashboardMessage::ScanBarcodes)
+                    && !d.selected_doc_id.is_empty())
+                .then(|| d.selected_doc_id.clone());
+                d.barcode_scanning = true;
+                let source_doc = doc_id.clone();
+                let state = Arc::clone(&self.state);
+                let language = d.settings.language.clone();
+                Task::perform(
+                    async move {
+                        if let Some(id) = source_doc {
+                            return Some(
+                                scan_barcodes_in_background(move || {
+                                    ops::decode_document_barcodes(&state, &id)
+                                })
+                                .await,
+                            );
+                        }
+                        let file = rfd::AsyncFileDialog::new()
+                            .set_title(tr(&language, "选择要扫描的图片", "Choose an image to scan"))
+                            .add_filter(
+                                tr(&language, "图片", "Images"),
+                                &["png", "jpg", "jpeg", "webp", "tif", "tiff", "bmp"],
+                            )
+                            .pick_file()
+                            .await?;
+                        let path = file.path().to_owned();
+                        Some(scan_barcodes_in_background(move || decode_barcode_file(&path)).await)
+                    },
+                    move |result| Message::DashboardBarcodesFinished {
+                        win_id,
+                        doc_id: doc_id.clone(),
+                        result,
+                    },
+                )
             }
             DashboardMessage::CopyText(txt) => {
                 let _ = self.state.platform.clipboard_write_text(&txt);
@@ -2455,6 +2517,7 @@ impl DesktopApp {
                         if let Some(ref mut hk) = self.hotkeys {
                             hk.apply_shortcuts(&saved.shortcuts);
                         }
+                        self.sync_context_escape();
                         self.sync_tray_and_language(&saved);
                         self.sync_theme_everywhere(&saved.theme_mode);
                         self.refresh_open_dashboard();
@@ -2586,6 +2649,7 @@ impl DesktopApp {
                         if let Some(ref mut hk) = self.hotkeys {
                             hk.apply_shortcuts(&saved.shortcuts);
                         }
+                        self.sync_context_escape();
                         self.sync_tray_and_language(&saved);
                         self.sync_theme_everywhere(&saved.theme_mode);
                         set_toast(
@@ -2634,6 +2698,14 @@ impl DesktopApp {
                 NativeSignal::TrayOpenDashboard => self.update(Message::OpenDashboard),
                 NativeSignal::TrayQuit => self.update(Message::Quit),
                 NativeSignal::HotkeyPressed(id) => {
+                    if id == NativeHotkeys::escape_key_id() {
+                        if let Some(win_id) = self.auto_scrolling_longshot() {
+                            return self.update(Message::Longshot(
+                                win_id,
+                                LongshotMessage::StopAutoScroll,
+                            ));
+                        }
+                    }
                     let action = self.hotkeys.as_ref().and_then(|h| h.action_for_id(id));
                     match action {
                         Some(HotkeyAction::Capture) => self.update(Message::StartCapture {
@@ -2651,9 +2723,7 @@ impl DesktopApp {
                         Some(HotkeyAction::TogglePinsVisibility) => {
                             self.update(Message::ToggleGroupVisibility)
                         }
-                        Some(HotkeyAction::CloseHoveredPin) => {
-                            self.update(Message::CloseHoveredPin)
-                        }
+                        Some(HotkeyAction::ContextEscape) => self.update(Message::CloseHoveredPin),
                         None => Task::none(),
                     }
                 }
@@ -2943,9 +3013,7 @@ impl DesktopApp {
                         pv.hovered = true;
                     }
                     self.hovered_pin_window = Some(win_id);
-                    if let Some(ref mut hk) = self.hotkeys {
-                        hk.set_pin_escape_active(true);
-                    }
+                    self.sync_context_escape();
                 } else {
                     if let Some(WindowKind::Pin(pv)) = self.windows.get_mut(&win_id) {
                         pv.hovered = false;
@@ -2959,14 +3027,10 @@ impl DesktopApp {
                     return self.update(Message::CancelCapture);
                 }
                 let Some(win_id) = self.hovered_pin_window.take() else {
-                    if let Some(ref mut hk) = self.hotkeys {
-                        hk.set_pin_escape_active(false);
-                    }
+                    self.sync_context_escape();
                     return Task::none();
                 };
-                if let Some(ref mut hk) = self.hotkeys {
-                    hk.set_pin_escape_active(false);
-                }
+                self.sync_context_escape();
                 let pin_id = match self.windows.get(&win_id) {
                     Some(WindowKind::Pin(pv)) => pv.pin.id.clone(),
                     _ => return Task::none(),
@@ -2999,6 +3063,41 @@ impl DesktopApp {
                             pv.show_hud(format!("OCR error: {e}"));
                         }
                     }
+                }
+                Task::none()
+            }
+            Message::PinBarcodesFinished(win_id, result) => {
+                if let Some(WindowKind::Pin(pv)) = self.windows.get_mut(&win_id) {
+                    pv.barcode_scanning = false;
+                    let lang = &pv.language;
+                    let status = match result {
+                        Ok(codes) if codes.is_empty() => {
+                            tr(lang, "未识别到条码", "No barcode found").to_string()
+                        }
+                        Ok(codes) => {
+                            let text = codes
+                                .iter()
+                                .map(|code| code.text.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            match self.state.platform.clipboard_write_text(&text) {
+                                Ok(()) => format!(
+                                    "{} · {}",
+                                    tr(lang, "已复制条码", "Barcode copied"),
+                                    text.chars().take(26).collect::<String>()
+                                ),
+                                Err(err) => format!(
+                                    "{} · {err}",
+                                    tr(lang, "复制条码失败", "Could not copy barcode")
+                                ),
+                            }
+                        }
+                        Err(err) => format!(
+                            "{} · {err}",
+                            tr(lang, "条码扫描失败", "Barcode scan failed")
+                        ),
+                    };
+                    pv.show_hud(status);
                 }
                 Task::none()
             }
@@ -3237,11 +3336,50 @@ impl DesktopApp {
                 }
                 Task::none()
             }
+            Message::DashboardBarcodesFinished {
+                win_id,
+                doc_id,
+                result,
+            } => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.barcode_scanning = false;
+                    if doc_id.as_ref().is_some_and(|id| *id != d.selected_doc_id) {
+                        return Task::none();
+                    }
+                    if let Some(result) = result {
+                        let lang = &d.settings.language;
+                        match result {
+                            Ok(codes) => {
+                                d.barcode_status = codes
+                                    .is_empty()
+                                    .then(|| tr(lang, "未识别到条码", "No barcodes found").into());
+                                d.barcodes = codes;
+                            }
+                            Err(err) => {
+                                d.barcode_status = Some(format!(
+                                    "{} · {err}",
+                                    tr(lang, "条码扫描失败", "Barcode scan failed")
+                                ));
+                                d.barcodes.clear();
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
 
             // Longshot
             Message::StartLongshot(region) => {
                 let close_task = self.close_overlay_window();
                 let target_hwnd = cancel_capture_session(&self.state);
+                if let Some(win_id) = self.longshot_window_id {
+                    return close_task.chain(window::gain_focus(win_id));
+                }
+                if self.longshot_starting {
+                    return close_task;
+                }
+                self.longshot_starting = true;
+                let session_id = self.state.current_capture_generation();
                 let app_state = Arc::clone(&self.state);
 
                 // Close overlay FIRST so DWM fully removes it before capturing frame 1!
@@ -3256,6 +3394,7 @@ impl DesktopApp {
                             }
                             let res = ops::start_long_screenshot(
                                 &app_state,
+                                session_id,
                                 region,
                                 StitchDirection::Vertical,
                                 true,
@@ -3267,7 +3406,7 @@ impl DesktopApp {
                     },
                     move |result| Message::LongshotStarted {
                         region,
-                        target_hwnd,
+                        session_id,
                         result,
                     },
                 );
@@ -3275,107 +3414,94 @@ impl DesktopApp {
             }
             Message::LongshotStarted {
                 region,
-                target_hwnd,
+                session_id,
                 result,
-            } => match result {
-                Ok((upd, preview)) => {
-                    let lang = self.state.settings.read().language.clone();
-                    let ls_state = LongshotViewState::new(lang, target_hwnd, true, preview, &upd);
-                    let mut tasks = Vec::new();
-                    if let Some(old_id) = self.longshot_window_id.take() {
-                        self.windows.remove(&old_id);
-                        tasks.push(window::close(old_id));
+            } => {
+                self.longshot_starting = false;
+                match result {
+                    Ok((upd, preview)) => {
+                        let lang = self.state.settings.read().language.clone();
+                        let ls_state =
+                            LongshotViewState::new(lang, session_id, true, preview, &upd);
+
+                        // Place Longshot preview window OUTSIDE the selected scroll region so it
+                        // never occludes the captured area or intercepts mouse wheel events!
+                        let win_w = 420.0_f32;
+                        let win_h = 620.0_f32;
+                        let monitors = self.state.platform.enumerate_monitors().unwrap_or_default();
+                        let vb = if monitors.is_empty() {
+                            LogicalRect::new(0.0, 0.0, 1920.0, 1080.0)
+                        } else {
+                            pxpaste_core::geometry::virtual_desktop_bounds(&monitors)
+                        };
+                        let right_x = region.x + region.width + 16.0;
+                        let left_x = region.x - win_w as f64 - 16.0;
+                        let pos_x = if right_x + win_w as f64 <= vb.x + vb.width {
+                            right_x
+                        } else if left_x >= vb.x {
+                            left_x
+                        } else {
+                            (vb.x + vb.width - win_w as f64 - 12.0).max(vb.x)
+                        };
+                        let pos_y = region.y.clamp(
+                            vb.y + 12.0,
+                            (vb.y + vb.height - win_h as f64 - 12.0).max(vb.y),
+                        );
+
+                        let settings = window::Settings {
+                            size: Size::new(win_w, win_h),
+                            position: window::Position::Specific(Point::new(
+                                pos_x as f32,
+                                pos_y as f32,
+                            )),
+                            level: window::Level::AlwaysOnTop,
+                            exit_on_close_request: false,
+                            ..window::Settings::default()
+                        };
+                        let (win_id, open_task) = window::open(settings);
+                        self.longshot_window_id = Some(win_id);
+                        self.windows
+                            .insert(win_id, WindowKind::Longshot(Box::new(ls_state)));
+                        open_task.discard()
                     }
-
-                    // Place Longshot preview window OUTSIDE the selected scroll region so it
-                    // never occludes the captured area or intercepts mouse wheel events!
-                    let win_w = 420.0_f32;
-                    let win_h = 620.0_f32;
-                    let monitors = self.state.platform.enumerate_monitors().unwrap_or_default();
-                    let vb = if monitors.is_empty() {
-                        LogicalRect::new(0.0, 0.0, 1920.0, 1080.0)
-                    } else {
-                        pxpaste_core::geometry::virtual_desktop_bounds(&monitors)
-                    };
-                    let right_x = region.x + region.width + 16.0;
-                    let left_x = region.x - win_w as f64 - 16.0;
-                    let pos_x = if right_x + win_w as f64 <= vb.x + vb.width {
-                        right_x
-                    } else if left_x >= vb.x {
-                        left_x
-                    } else {
-                        (vb.x + vb.width - win_w as f64 - 12.0).max(vb.x)
-                    };
-                    let pos_y = region.y.clamp(
-                        vb.y + 12.0,
-                        (vb.y + vb.height - win_h as f64 - 12.0).max(vb.y),
-                    );
-
-                    let settings = window::Settings {
-                        size: Size::new(win_w, win_h),
-                        position: window::Position::Specific(Point::new(
-                            pos_x as f32,
-                            pos_y as f32,
-                        )),
-                        level: window::Level::AlwaysOnTop,
-                        exit_on_close_request: false,
-                        ..window::Settings::default()
-                    };
-                    let (win_id, open_task) = window::open(settings);
-                    self.longshot_window_id = Some(win_id);
-                    self.windows
-                        .insert(win_id, WindowKind::Longshot(Box::new(ls_state)));
-                    tasks.push(open_task.discard());
-                    Task::batch(tasks)
-                }
-                Err(e) => {
-                    warn!(error = %e, "start_long_screenshot failed");
-                    if let Some(dash_id) = self.dashboard_window_id {
-                        if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&dash_id) {
-                            d.toast = Some(format!("Longshot failed: {e}"));
+                    Err(e) => {
+                        warn!(error = %e, "start_long_screenshot failed");
+                        if let Some(dash_id) = self.dashboard_window_id {
+                            if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&dash_id) {
+                                d.toast = Some(format!("Longshot failed: {e}"));
+                            }
                         }
+                        Task::none()
                     }
-                    Task::none()
                 }
-            },
+            }
             Message::Longshot(win_id, lmsg) => {
                 if self.longshot_window_id != Some(win_id) {
                     return Task::none();
                 }
                 match lmsg {
                     LongshotMessage::CaptureStep => {
-                        if let Some(WindowKind::Longshot(ls)) = self.windows.get_mut(&win_id) {
-                            if ls.step_in_flight {
-                                return Task::none();
-                            }
-                            ls.step_in_flight = true;
+                        if self.auto_scrolling_longshot() == Some(win_id) {
+                            return Task::none();
                         }
-                        let app_state = Arc::clone(&self.state);
-                        Task::perform(
-                            async move {
-                                let (tx, rx) = iced::futures::channel::oneshot::channel();
-                                std::thread::spawn(move || {
-                                    let r = ops::capture_long_screenshot_step(&app_state, None);
-                                    let _ = tx.send(r);
-                                });
-                                rx.await
-                                    .unwrap_or_else(|_| Err("longshot step aborted".into()))
-                            },
-                            Message::LongshotStepFinished,
-                        )
+                        self.capture_longshot_frame(win_id, Duration::ZERO)
                     }
-                    LongshotMessage::ToggleAutoScroll => {
-                        let mut target_to_focus = None;
+                    LongshotMessage::StartAutoScroll => {
                         if let Some(WindowKind::Longshot(ls)) = self.windows.get_mut(&win_id) {
-                            ls.auto_scrolling = !ls.auto_scrolling;
-                            ls.consecutive_duplicates = 0;
-                            if ls.auto_scrolling {
-                                target_to_focus = ls.target_hwnd;
+                            if !ls.step_in_flight {
+                                ls.auto_scrolling = true;
+                                ls.consecutive_duplicates = 0;
                             }
                         }
-                        if let Some(hwnd) = target_to_focus {
-                            self.state.platform.restore_foreground_window(hwnd);
+                        self.sync_context_escape();
+                        Task::none()
+                    }
+                    LongshotMessage::StopAutoScroll => {
+                        if let Some(WindowKind::Longshot(ls)) = self.windows.get_mut(&win_id) {
+                            ls.auto_scrolling = false;
+                            ls.consecutive_duplicates = 0;
                         }
+                        self.sync_context_escape();
                         Task::none()
                     }
                     LongshotMessage::ToggleRollback(enabled) => {
@@ -3441,38 +3567,26 @@ impl DesktopApp {
                 }
             }
             Message::LongshotAutoTick => {
-                let target_hwnd = if let Some(wid) = self.longshot_window_id {
-                    if let Some(WindowKind::Longshot(ls)) = self.windows.get_mut(&wid) {
-                        if !ls.auto_scrolling || ls.step_in_flight {
-                            return Task::none();
-                        }
-                        ls.step_in_flight = true;
-                        ls.target_hwnd
-                    } else {
-                        return Task::none();
-                    }
-                } else {
+                let Some(wid) = self.auto_scrolling_longshot() else {
                     return Task::none();
                 };
-                let app_state = Arc::clone(&self.state);
-                Task::perform(
-                    async move {
-                        let (tx, rx) = iced::futures::channel::oneshot::channel();
-                        std::thread::spawn(move || {
-                            if let Some(hwnd) = target_hwnd {
-                                app_state.platform.restore_foreground_window(hwnd);
-                            }
-                            let r = ops::capture_long_screenshot_step(&app_state, Some(-360));
-                            let _ = tx.send(r);
-                        });
-                        rx.await
-                            .unwrap_or_else(|_| Err("auto-scroll aborted".into()))
-                    },
-                    Message::LongshotStepFinished,
-                )
+                let Some(WindowKind::Longshot(ls)) = self.windows.get_mut(&wid) else {
+                    return Task::none();
+                };
+                if ls.step_in_flight {
+                    return Task::none();
+                }
+                // Send the wheel event on the update thread so a queued frame cannot scroll after Stop.
+                if let Err(err) = ops::scroll_long_screenshot(&self.state, ls.session_id, -360) {
+                    ls.auto_scrolling = false;
+                    ls.status_text = err;
+                    self.sync_context_escape();
+                    return Task::none();
+                }
+                self.capture_longshot_frame(wid, Duration::from_millis(260))
             }
-            Message::LongshotStepFinished(res) => {
-                if let Some(wid) = self.longshot_window_id {
+            Message::LongshotStepFinished(wid, res) => {
+                if self.longshot_window_id == Some(wid) {
                     if let Some(WindowKind::Longshot(ls)) = self.windows.get_mut(&wid) {
                         ls.step_in_flight = false;
                         match res {
@@ -3497,6 +3611,7 @@ impl DesktopApp {
                             }
                         }
                     }
+                    self.sync_context_escape();
                 }
                 Task::none()
             }
@@ -3671,18 +3786,30 @@ impl DesktopApp {
             Message::RecorderExportPicked(_, None) => Task::none(),
 
             // Keyboard handling
-            Message::KeyPressed { key, modifiers } => {
+            Message::KeyPressed {
+                win_id,
+                key,
+                modifiers,
+                repeat,
+            } => {
                 if self.overlay_window_id.is_some() {
                     return self.handle_overlay_key(key, modifiers);
                 }
-                if let Some(ls_id) = self.longshot_window_id {
+                if self.longshot_window_id == Some(win_id) && !repeat {
                     match key.as_ref() {
                         keyboard::Key::Named(keyboard::key::Named::Space) => {
-                            return self
-                                .update(Message::Longshot(ls_id, LongshotMessage::CaptureStep));
+                            let action = if self.auto_scrolling_longshot() == Some(win_id) {
+                                LongshotMessage::StopAutoScroll
+                            } else {
+                                LongshotMessage::CaptureStep
+                            };
+                            return self.update(Message::Longshot(win_id, action));
                         }
                         keyboard::Key::Named(keyboard::key::Named::Escape) => {
-                            return self.update(Message::Longshot(ls_id, LongshotMessage::Cancel));
+                            return self.update(Message::Longshot(
+                                win_id,
+                                LongshotMessage::StopAutoScroll,
+                            ));
                         }
                         _ => {}
                     }
@@ -3715,6 +3842,7 @@ impl DesktopApp {
                 } else if self.longshot_window_id == Some(win_id) {
                     self.longshot_window_id = None;
                     ops::cancel_long_screenshot(&self.state);
+                    self.sync_context_escape();
                 } else if self.recorder_window_id == Some(win_id) {
                     self.recorder_window_id = None;
                 } else if let Some(WindowKind::Pin(pv)) = removed {
@@ -3747,6 +3875,7 @@ impl DesktopApp {
                 } else if self.longshot_window_id == Some(win_id) {
                     self.longshot_window_id = None;
                     ops::cancel_long_screenshot(&self.state);
+                    self.sync_context_escape();
                 } else if self.recorder_window_id == Some(win_id) {
                     self.recorder_window_id = None;
                 } else if let Some(WindowKind::Pin(pv)) = removed {
@@ -3791,9 +3920,36 @@ impl DesktopApp {
     fn close_longshot_window(&mut self) -> Task<Message> {
         if let Some(wid) = self.longshot_window_id.take() {
             self.windows.remove(&wid);
+            self.sync_context_escape();
             return window::close(wid);
         }
         Task::none()
+    }
+
+    fn capture_longshot_frame(&mut self, win_id: window::Id, settle: Duration) -> Task<Message> {
+        let Some(WindowKind::Longshot(ls)) = self.windows.get_mut(&win_id) else {
+            return Task::none();
+        };
+        if ls.step_in_flight {
+            return Task::none();
+        }
+        ls.step_in_flight = true;
+        let session_id = ls.session_id;
+        let state = Arc::clone(&self.state);
+        Task::perform(
+            async move {
+                let (tx, rx) = iced::futures::channel::oneshot::channel();
+                std::thread::spawn(move || {
+                    if !settle.is_zero() {
+                        std::thread::sleep(settle);
+                    }
+                    let _ = tx.send(ops::capture_long_screenshot_step(&state, session_id));
+                });
+                rx.await
+                    .unwrap_or_else(|_| Err("longshot step aborted".into()))
+            },
+            move |result| Message::LongshotStepFinished(win_id, result),
+        )
     }
 
     fn handle_overlay_key(
@@ -4030,6 +4186,17 @@ fn native_signal_stream() -> impl iced::futures::Stream<Item = NativeSignal> {
     })
 }
 
+async fn scan_barcodes_in_background(
+    scan: impl FnOnce() -> Result<Vec<DecodedBarcode>, String> + Send + 'static,
+) -> Result<Vec<DecodedBarcode>, String> {
+    let (tx, rx) = iced::futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(scan());
+    });
+    rx.await
+        .unwrap_or_else(|_| Err("barcode scan was interrupted".into()))
+}
+
 fn main() -> iced::Result {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -4038,7 +4205,7 @@ fn main() -> iced::Result {
              Usage:\n  \
                pxpaste [--capture | --pin-clipboard | --dashboard] [--data-dir <PATH>]\n  \
                pxpaste --ocr <PNG_PATH> [LANG]\n  \
-               pxpaste --decode-barcode <PNG_PATH>",
+               pxpaste --decode-barcode <IMAGE_PATH>",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());

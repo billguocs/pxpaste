@@ -12,7 +12,8 @@ use crate::theme_ui::palette;
 #[derive(Debug, Clone)]
 pub enum LongshotMessage {
     CaptureStep,
-    ToggleAutoScroll,
+    StartAutoScroll,
+    StopAutoScroll,
     ToggleRollback(bool),
     FinishPin,
     FinishCopy,
@@ -23,7 +24,7 @@ pub enum LongshotMessage {
 
 pub struct LongshotViewState {
     pub language: String,
-    pub target_hwnd: Option<u64>,
+    pub session_id: u64,
     pub rollback_enabled: bool,
     pub auto_scrolling: bool,
     pub step_in_flight: bool,
@@ -37,14 +38,14 @@ pub struct LongshotViewState {
 impl LongshotViewState {
     pub fn new(
         language: String,
-        target_hwnd: Option<u64>,
+        session_id: u64,
         rollback_enabled: bool,
         initial: RgbaImage,
         upd: &StitchUpdate,
     ) -> Self {
         let mut s = Self {
             language,
-            target_hwnd,
+            session_id,
             rollback_enabled,
             auto_scrolling: false,
             step_in_flight: false,
@@ -149,59 +150,67 @@ pub fn view_longshot(state: &LongshotViewState) -> Element<'_, LongshotMessage> 
         }
     });
 
-    let actions = row![
+    let can_capture = !state.auto_scrolling && !state.step_in_flight;
+    let capture_controls = row![
         ls_btn(
             tr(lang, "采集一帧 (空格)", "Capture Frame (Space)"),
             true,
             false,
-            LongshotMessage::CaptureStep
+            can_capture.then_some(LongshotMessage::CaptureStep)
         ),
         ls_btn(
             if state.auto_scrolling {
-                tr(lang, "停止自动滚动", "Stop Auto-Scroll")
+                tr(lang, "停止滚动 (Esc)", "Stop Scrolling (Esc)")
             } else {
                 tr(lang, "开始自动滚动", "Start Auto-Scroll")
             },
             false,
-            false,
-            LongshotMessage::ToggleAutoScroll
+            state.auto_scrolling,
+            if state.auto_scrolling {
+                Some(LongshotMessage::StopAutoScroll)
+            } else {
+                can_capture.then_some(LongshotMessage::StartAutoScroll)
+            }
         ),
-        Space::new().width(Length::Fill),
+    ]
+    .spacing(6);
+
+    let export_controls = row![
         ls_btn(
             tr(lang, "贴图", "Pin"),
             false,
             false,
-            LongshotMessage::FinishPin
+            can_capture.then_some(LongshotMessage::FinishPin)
         ),
         ls_btn(
             tr(lang, "复制", "Copy"),
             false,
             false,
-            LongshotMessage::FinishCopy
+            can_capture.then_some(LongshotMessage::FinishCopy)
         ),
         ls_btn(
             tr(lang, "保存 PNG", "Save PNG"),
             false,
             false,
-            LongshotMessage::FinishSavePng
+            can_capture.then_some(LongshotMessage::FinishSavePng)
         ),
         ls_btn(
             tr(lang, "保存 PDF", "Save PDF"),
             false,
             false,
-            LongshotMessage::FinishSavePdf
+            can_capture.then_some(LongshotMessage::FinishSavePdf)
         ),
         ls_btn(
             tr(lang, "取消", "Cancel"),
             false,
             true,
-            LongshotMessage::Cancel
+            Some(LongshotMessage::Cancel)
         ),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
 
-    container(column![header, preview_box, actions].spacing(10))
+    container(column![header, capture_controls, preview_box, export_controls].spacing(10))
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(12)
@@ -219,11 +228,11 @@ fn ls_btn<'a>(
     label: &'a str,
     primary: bool,
     danger: bool,
-    msg: LongshotMessage,
+    msg: Option<LongshotMessage>,
 ) -> Element<'a, LongshotMessage> {
     button(text(label).size(12))
         .padding([5, 9])
-        .on_press(msg)
+        .on_press_maybe(msg)
         .style(move |theme: &Theme, status| {
             let p = palette(matches!(theme, Theme::Light));
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -246,7 +255,9 @@ fn ls_btn<'a>(
             };
             button::Style {
                 background: Some(Background::Color(bg)),
-                text_color: if primary || danger {
+                text_color: if matches!(status, button::Status::Disabled) {
+                    p.text_muted
+                } else if primary || danger {
                     Color::WHITE
                 } else {
                     p.btn_text

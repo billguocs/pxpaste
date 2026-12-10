@@ -70,6 +70,7 @@ pub enum DashboardMessage {
     StopSpeaking,
     ExportTtsWav,
     ScanBarcodes,
+    ScanBarcodeFile,
     CopyText(String),
     SelectAiKind(AiTaskKind),
     AiTargetLangChanged(String),
@@ -147,6 +148,8 @@ pub struct DashboardState {
     pub selected_voice: String,
     pub barcode_formats: Vec<BarcodeFormatInfo>,
     pub barcodes: Vec<DecodedBarcode>,
+    pub barcode_scanning: bool,
+    pub barcode_status: Option<String>,
     pub ai_kind: AiTaskKind,
     pub ai_target_lang: String,
     pub ai_status: String,
@@ -215,6 +218,8 @@ impl DashboardState {
             selected_voice: String::new(),
             barcode_formats,
             barcodes: Vec::new(),
+            barcode_scanning: false,
+            barcode_status: None,
             ai_kind: AiTaskKind::Translate,
             ai_target_lang: "en".into(),
             ai_status: String::new(),
@@ -1107,7 +1112,7 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
     );
 
     // Barcode Scanner Card
-    let mut bc_col = column![row![
+    let mut barcode_header = row![
         text(format!(
             "{} ({} {})",
             tr(
@@ -1121,39 +1126,58 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
         .size(14)
         .style(txt_primary),
         Space::new().width(Length::Fill),
-        dash_btn(
-            tr(lang, "扫描条码", "Scan Barcodes"),
-            true,
-            false,
-            DashboardMessage::ScanBarcodes,
-        ),
     ]
-    .align_y(Alignment::Center),]
+    .align_y(Alignment::Center)
     .spacing(6);
-    if st.barcodes.is_empty() {
+    if st.barcode_scanning {
+        barcode_header = barcode_header.push(
+            text(tr(lang, "正在扫描…", "Scanning…"))
+                .size(12)
+                .style(txt_muted),
+        );
+    } else {
+        if !st.selected_doc_id.is_empty() {
+            barcode_header = barcode_header.push(dash_btn(
+                tr(lang, "扫描所选截图", "Scan Selected Capture"),
+                true,
+                false,
+                DashboardMessage::ScanBarcodes,
+            ));
+        }
+        barcode_header = barcode_header.push(dash_btn(
+            tr(lang, "扫描图片…", "Scan Image…"),
+            st.selected_doc_id.is_empty(),
+            false,
+            DashboardMessage::ScanBarcodeFile,
+        ));
+    }
+
+    let mut bc_col = column![barcode_header].spacing(6);
+    if let Some(status) = &st.barcode_status {
+        bc_col = bc_col.push(text(status).size(12).style(txt_muted));
+    } else if st.barcodes.is_empty() && !st.barcode_scanning {
         bc_col = bc_col.push(
             text(tr(lang, "尚未扫描到条码。", "No barcodes scanned yet."))
                 .size(12)
                 .style(txt_muted),
         );
-    } else {
-        for b in &st.barcodes {
-            bc_col = bc_col.push(
-                row![
-                    text(format!("[{}] {}", b.format, b.text))
-                        .size(12.5)
-                        .style(txt_primary),
-                    Space::new().width(Length::Fill),
-                    dash_btn(
-                        tr(lang, "复制", "Copy"),
-                        false,
-                        false,
-                        DashboardMessage::CopyText(b.text.clone()),
-                    ),
-                ]
-                .align_y(Alignment::Center),
-            );
-        }
+    }
+    for b in &st.barcodes {
+        bc_col = bc_col.push(
+            row![
+                text(format!("[{}] {}", b.format, b.text))
+                    .size(12.5)
+                    .style(txt_primary),
+                Space::new().width(Length::Fill),
+                dash_btn(
+                    tr(lang, "复制", "Copy"),
+                    false,
+                    false,
+                    DashboardMessage::CopyText(b.text.clone()),
+                ),
+            ]
+            .align_y(Alignment::Center),
+        );
     }
 
     // AI Workbench Card

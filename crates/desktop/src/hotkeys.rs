@@ -14,14 +14,14 @@ pub enum HotkeyAction {
     PinClipboard,
     RestoreLastClosed,
     TogglePinsVisibility,
-    CloseHoveredPin,
+    ContextEscape,
 }
 
 pub struct NativeHotkeys {
     manager: GlobalHotKeyManager,
     registered: Vec<HotKey>,
     id_to_action: HashMap<u32, HotkeyAction>,
-    pin_esc_hotkey: Option<HotKey>,
+    context_escape: Option<HotKey>,
 }
 
 impl NativeHotkeys {
@@ -40,38 +40,40 @@ impl NativeHotkeys {
             manager,
             registered: Vec::new(),
             id_to_action: HashMap::new(),
-            pin_esc_hotkey: None,
+            context_escape: None,
         };
         this.apply_shortcuts(shortcuts);
         Ok(this)
     }
 
-    /// Dynamically registers/unregisters `Esc` ONLY while the pointer is hovering a Pin window,
-    /// allowing instant hover+Esc dismissal even when another OS app holds focus, while leaving
-    /// `Esc` completely untouched everywhere else when not hovering a Pin.
-    pub fn set_pin_escape_active(&mut self, active: bool) {
+    pub fn escape_key_id() -> u32 {
+        HotKey::new(None, Code::Escape).id()
+    }
+
+    /// Keeps Escape available when a hovered pin or auto-scroll needs it without app focus.
+    pub fn set_context_escape_active(&mut self, active: bool) {
         if active {
-            if self.pin_esc_hotkey.is_some() {
+            let hk = HotKey::new(None, Code::Escape);
+            if self.id_to_action.contains_key(&hk.id()) {
                 return;
             }
-            let hk = HotKey::new(None, Code::Escape);
             if self.manager.register(hk).is_ok() {
                 self.id_to_action
-                    .insert(hk.id(), HotkeyAction::CloseHoveredPin);
-                self.pin_esc_hotkey = Some(hk);
+                    .insert(hk.id(), HotkeyAction::ContextEscape);
+                self.context_escape = Some(hk);
             }
-        } else if let Some(hk) = self.pin_esc_hotkey.take() {
+        } else if let Some(hk) = self.context_escape.take() {
             let _ = self.manager.unregister(hk);
             self.id_to_action.remove(&hk.id());
         }
     }
 
     pub fn apply_shortcuts(&mut self, shortcuts: &ShortcutSettings) {
+        self.set_context_escape_active(false);
         if !self.registered.is_empty() {
             let _ = self.manager.unregister_all(&self.registered);
             self.registered.clear();
-            let esc_id = self.pin_esc_hotkey.map(|h| h.id());
-            self.id_to_action.retain(|id, _| Some(*id) == esc_id);
+            self.id_to_action.clear();
         }
 
         let bindings = [

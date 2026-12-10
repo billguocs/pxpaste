@@ -932,6 +932,7 @@ pub fn run_script_action(
 
 pub fn start_long_screenshot(
     state: &AppState,
+    session_id: u64,
     region: LogicalRect,
     direction: StitchDirection,
     rollback_enabled: bool,
@@ -948,34 +949,54 @@ pub fn start_long_screenshot(
         .unwrap_or_else(|| first_frame.clone());
 
     *state.long_shot.lock() = Some(ActiveLongShot {
+        session_id,
         region,
+        scroll_target: state.platform.mouse_scroll_target(
+            region.x + region.width * 0.5,
+            region.y + region.height * 0.5,
+        ),
         stitcher,
         rollback_enabled,
     });
     Ok((upd, preview))
 }
 
-pub fn capture_long_screenshot_step(
-    state: &AppState,
-    auto_scroll_delta: Option<i32>,
-) -> Result<(StitchUpdate, RgbaImage), String> {
-    let (region, horizontal) = {
+pub fn scroll_long_screenshot(state: &AppState, session_id: u64, delta: i32) -> Result<(), String> {
+    let (region, target, horizontal) = {
         let guard = state.long_shot.lock();
         let ls = guard
             .as_ref()
+            .filter(|ls| ls.session_id == session_id)
             .ok_or_else(|| "no active long screenshot session".to_string())?;
         (
             ls.region,
+            ls.scroll_target,
             ls.stitcher.direction() == StitchDirection::Horizontal,
         )
     };
+    state
+        .platform
+        .send_mouse_scroll(
+            target,
+            region.x + region.width * 0.5,
+            region.y + region.height * 0.5,
+            delta,
+            horizontal,
+        )
+        .map_err(|err| err.to_string())
+}
 
-    if let Some(delta) = auto_scroll_delta {
-        let cx = region.x + region.width * 0.5;
-        let cy = region.y + region.height * 0.5;
-        let _ = state.platform.send_mouse_scroll(cx, cy, delta, horizontal);
-        std::thread::sleep(Duration::from_millis(260));
-    }
+pub fn capture_long_screenshot_step(
+    state: &AppState,
+    session_id: u64,
+) -> Result<(StitchUpdate, RgbaImage), String> {
+    let region = state
+        .long_shot
+        .lock()
+        .as_ref()
+        .filter(|ls| ls.session_id == session_id)
+        .map(|ls| ls.region)
+        .ok_or_else(|| "long screenshot session ended".to_string())?;
 
     let frame = state
         .platform
@@ -985,6 +1006,7 @@ pub fn capture_long_screenshot_step(
     let mut guard = state.long_shot.lock();
     let ls = guard
         .as_mut()
+        .filter(|ls| ls.session_id == session_id)
         .ok_or_else(|| "long screenshot session ended".to_string())?;
     let upd = ls.stitcher.push_frame(&frame);
     let preview = ls.stitcher.current_image().cloned().unwrap_or(frame);

@@ -18,7 +18,9 @@ use pxpaste_media::stitch::LongScreenshotStitcher;
 use pxpaste_platform::{create_platform_backend, PlatformBackend};
 
 pub struct ActiveLongShot {
+    pub session_id: u64,
     pub region: LogicalRect,
+    pub scroll_target: Option<u64>,
     pub stitcher: LongScreenshotStitcher,
     pub rollback_enabled: bool,
 }

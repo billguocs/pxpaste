@@ -1,7 +1,11 @@
 use std::path::Path;
 use std::sync::Mutex;
 
+use core_foundation::base::CFRelease;
 use core_graphics::display::{CGDisplay, CGGetActiveDisplayList};
+use core_graphics::event::{CGEventTapLocation, ScrollEventUnit};
+use core_graphics::geometry::CGPoint;
+use core_graphics::sys::{CGEventRef, CGEventSourceRef};
 use objc2::rc::Retained;
 use objc2::AnyThread;
 // Retain the existing AppKit speech backend for this release.
@@ -21,6 +25,17 @@ use crate::{
 extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
+    fn CGPreflightPostEventAccess() -> bool;
+    fn CGEventCreateScrollWheelEvent2(
+        source: CGEventSourceRef,
+        units: u32,
+        wheel_count: u32,
+        wheel1: i32,
+        wheel2: i32,
+        wheel3: i32,
+    ) -> CGEventRef;
+    fn CGEventSetLocation(event: CGEventRef, location: CGPoint);
+    fn CGEventPost(tap: CGEventTapLocation, event: CGEventRef);
 }
 
 static ACTIVE_SYNTH: Mutex<Option<usize>> = Mutex::new(None);
@@ -176,11 +191,43 @@ impl PlatformBackend for MacOsBackend {
 
     fn send_mouse_scroll(
         &self,
-        _logical_x: f64,
-        _logical_y: f64,
-        _delta: i32,
-        _horizontal: bool,
+        _target: Option<u64>,
+        logical_x: f64,
+        logical_y: f64,
+        delta: i32,
+        horizontal: bool,
     ) -> PlatformResult<()> {
+        let lines = delta / 120;
+        let (count, vertical, horizontal) = if horizontal {
+            (2, 0, lines)
+        } else {
+            (1, lines, 0)
+        };
+        // SAFETY: A null source selects the default Quartz event source. The created
+        // event is checked before use and released after posting.
+        unsafe {
+            if !CGPreflightPostEventAccess() {
+                return Err(PlatformError::PermissionDenied(
+                    "Accessibility access is required for auto-scroll on macOS".into(),
+                ));
+            }
+            let event = CGEventCreateScrollWheelEvent2(
+                std::ptr::null_mut(),
+                ScrollEventUnit::LINE,
+                count,
+                vertical,
+                horizontal,
+                0,
+            );
+            if event.is_null() {
+                return Err(PlatformError::WindowOp(
+                    "could not create a scroll event".into(),
+                ));
+            }
+            CGEventSetLocation(event, CGPoint::new(logical_x, logical_y));
+            CGEventPost(CGEventTapLocation::HID, event);
+            CFRelease(event.cast());
+        }
         Ok(())
     }
 

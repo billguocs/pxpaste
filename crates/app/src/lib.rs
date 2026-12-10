@@ -15,6 +15,7 @@ mod tests {
         LogicalRect, MonitorInfo, MonitorRotation, PhysicalRect, PointF64,
     };
     use pxpaste_media::ocr::OcrResult;
+    use pxpaste_media::stitch::StitchDirection;
     use pxpaste_platform::{
         AudioDeviceInfo, ClipboardPayload, PermissionState, PlatformBackend, PlatformError,
         PlatformPermissions, PlatformResult, TtsVoiceInfo,
@@ -99,7 +100,14 @@ mod tests {
         fn capture_window_frame(&self, _window_id: u64) -> PlatformResult<Option<RgbaImage>> {
             Ok(None)
         }
-        fn send_mouse_scroll(&self, _: f64, _: f64, _: i32, _: bool) -> PlatformResult<()> {
+        fn send_mouse_scroll(
+            &self,
+            _: Option<u64>,
+            _: f64,
+            _: f64,
+            _: i32,
+            _: bool,
+        ) -> PlatformResult<()> {
             Ok(())
         }
         fn get_foreground_window(&self) -> Option<u64> {
@@ -156,6 +164,30 @@ mod tests {
         fn request_screen_recording_permission(&self) -> PlatformResult<PermissionState> {
             Ok(PermissionState::Granted)
         }
+    }
+
+    #[test]
+    fn a_stale_longshot_step_cannot_scroll_or_stitch_a_new_session() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("pxpaste-longshot-test-{}", Uuid::new_v4()));
+        let state = AppState::initialize_with_backend(
+            tmp_dir.clone(),
+            Box::new(MockPlatform::dual_mixed_dpi(Arc::new(Mutex::new(None)))),
+        )
+        .unwrap();
+        let region = LogicalRect::new(0.0, 0.0, 16.0, 16.0);
+        crate::ops::start_long_screenshot(&state, 1, region, StitchDirection::Vertical, true)
+            .unwrap();
+        crate::ops::cancel_long_screenshot(&state);
+        crate::ops::start_long_screenshot(&state, 2, region, StitchDirection::Vertical, true)
+            .unwrap();
+
+        assert!(crate::ops::scroll_long_screenshot(&state, 1, -360).is_err());
+        assert!(crate::ops::capture_long_screenshot_step(&state, 1).is_err());
+        assert!(crate::ops::capture_long_screenshot_step(&state, 2).is_ok());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(tmp_dir);
     }
 
     #[test]

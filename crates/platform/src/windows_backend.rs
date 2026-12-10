@@ -10,7 +10,7 @@ use pxpaste_media::ocr::OcrResult;
 use tracing::{debug, warn};
 use windows::core::{w, PWSTR};
 use windows::Win32::Foundation::{
-    GlobalFree, BOOL, COLORREF, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT,
+    GlobalFree, BOOL, COLORREF, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
@@ -51,18 +51,16 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL, MOUSEINPUT,
-};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA, MONITORINFOF_PRIMARY,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    IsWindowVisible, PostMessageW, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, WindowFromPoint, GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA,
+    MONITORINFOF_PRIMARY, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT,
 };
 
 use crate::{
@@ -847,39 +845,54 @@ impl PlatformBackend for WindowsBackend {
         }
     }
 
+    fn mouse_scroll_target(&self, logical_x: f64, logical_y: f64) -> Option<u64> {
+        let ref_scale = Self::primary_scale(&Self::raw_monitors().ok()?);
+        let point = POINT {
+            x: (logical_x * ref_scale).round() as i32,
+            y: (logical_y * ref_scale).round() as i32,
+        };
+        // SAFETY: WindowFromPoint accepts a screen coordinate and returns an opaque HWND.
+        let hwnd = unsafe { WindowFromPoint(point) };
+        (!hwnd.0.is_null()).then_some(hwnd.0 as usize as u64)
+    }
+
     fn send_mouse_scroll(
         &self,
+        target: Option<u64>,
         logical_x: f64,
         logical_y: f64,
         delta: i32,
         horizontal: bool,
     ) -> PlatformResult<()> {
-        let raw = Self::raw_monitors()?;
-        let ref_scale = Self::primary_scale(&raw);
-        let px = (logical_x * ref_scale).round() as i32;
-        let py = (logical_y * ref_scale).round() as i32;
+        let target =
+            target.ok_or_else(|| PlatformError::WindowOp("no scroll target found".into()))?;
+        let hwnd = HWND(target as usize as *mut std::ffi::c_void);
+        let ref_scale = Self::primary_scale(&Self::raw_monitors()?);
+        let x = (logical_x * ref_scale).round() as i32;
+        let y = (logical_y * ref_scale).round() as i32;
+        let coordinates = u32::from(x as u16) | (u32::from(y as u16) << 16);
+        let wheel_delta = usize::from(delta as u16) << 16;
+        let message = if horizontal {
+            WM_MOUSEHWHEEL
+        } else {
+            WM_MOUSEWHEEL
+        };
+        // SAFETY: The wheel message carries packed integers, and we validate the target HWND.
         unsafe {
-            let _ = SetCursorPos(px, py);
-            let input = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: delta as u32,
-                        dwFlags: if horizontal {
-                            MOUSEEVENTF_HWHEEL
-                        } else {
-                            MOUSEEVENTF_WHEEL
-                        },
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            };
-            SendInput(&[input], size_of::<INPUT>() as i32);
+            let mut pid = 0;
+            if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 || pid == GetCurrentProcessId() {
+                return Err(PlatformError::WindowOp(
+                    "scroll target is unavailable".into(),
+                ));
+            }
+            PostMessageW(
+                hwnd,
+                message,
+                WPARAM(wheel_delta),
+                LPARAM(coordinates as isize),
+            )
+            .map_err(|err| PlatformError::WindowOp(err.to_string()))
         }
-        Ok(())
     }
 
     fn get_foreground_window(&self) -> Option<u64> {

@@ -112,9 +112,15 @@ pub trait PlatformBackend: Send + Sync {
     /// Returns `Ok(None)` when the source window has been closed or destroyed.
     fn capture_window_frame(&self, window_id: u64) -> PlatformResult<Option<RgbaImage>>;
 
-    /// M4: Synthesizes a mouse wheel scroll at the specified global logical desktop coordinate.
+    /// Resolves the window under a logical point before opening the long screenshot panel.
+    fn mouse_scroll_target(&self, _logical_x: f64, _logical_y: f64) -> Option<u64> {
+        None
+    }
+
+    /// Sends a wheel event without moving the pointer or changing the foreground window.
     fn send_mouse_scroll(
         &self,
+        target: Option<u64>,
         logical_x: f64,
         logical_y: f64,
         delta: i32,

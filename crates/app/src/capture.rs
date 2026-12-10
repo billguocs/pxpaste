@@ -12,7 +12,7 @@ use pxpaste_core::geometry::{
 };
 use pxpaste_core::pin::{HistoryEntry, PinItem};
 use pxpaste_core::settings::ExportFormat;
-use pxpaste_media::barcode::decode_barcodes;
+use pxpaste_media::barcode::decode_barcode_file;
 use pxpaste_media::{save_image_to_path, ExportOptions};
 use pxpaste_platform::{create_platform_backend, PlatformBackend};
 use serde::{Deserialize, Serialize};
@@ -396,13 +396,8 @@ pub fn commit_capture_operation(
 /// Returns `true` when a headless CLI command executed and the process should exit immediately.
 pub fn run_headless_cli_if_requested(args: &[String]) -> bool {
     if args.len() >= 3 && args[1] == "--decode-barcode" {
-        let path = &args[2];
-        match std::fs::read(path).and_then(|b| {
-            RgbaImage::from_png_bytes(&b)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-        }) {
-            Ok(img) => {
-                let res = decode_barcodes(&img);
+        match decode_barcode_file(std::path::Path::new(&args[2])) {
+            Ok(res) => {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
             }
             Err(e) => eprintln!("decode-barcode error: {e}"),
