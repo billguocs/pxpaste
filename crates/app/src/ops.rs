@@ -86,9 +86,9 @@ pub fn get_diagnostics(state: &AppState) -> DiagnosticsSnapshot {
 pub fn save_settings(state: &AppState, mut settings: AppSettings) -> Result<AppSettings, String> {
     settings.language = normalize_language(&settings.language);
     settings.theme_mode = normalize_theme_mode(&settings.theme_mode);
-    state
-        .storage
-        .lock()
+    // Keep the database and in-memory limit in sync with concurrent capture writes.
+    let mut storage = state.storage.lock();
+    storage
         .save_settings(&settings)
         .map_err(|e| e.to_string())?;
     *state.settings.write() = settings.clone();
@@ -1044,7 +1044,7 @@ pub fn finish_long_screenshot(
     let doc_id = doc.id.clone();
     state.put_and_persist_document(doc)?;
 
-    let _ = state.storage.lock().add_history_entry(&HistoryEntry {
+    state.record_capture_history(&HistoryEntry {
         id: Uuid::new_v4().to_string(),
         document_id: doc_id.clone(),
         width: w,

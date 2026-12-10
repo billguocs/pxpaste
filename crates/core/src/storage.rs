@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -98,6 +99,7 @@ impl Storage {
                     action TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS history_entries_created_at ON history_entries(created_at);
 
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
@@ -466,8 +468,12 @@ impl Storage {
         })
     }
 
-    pub fn add_history_entry(&self, entry: &HistoryEntry) -> CoreResult<()> {
-        self.conn
+    pub fn add_history_entry(&mut self, entry: &HistoryEntry, limit: NonZeroU32) -> CoreResult<()> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        tx
             .execute(
                 r#"
                 INSERT INTO history_entries (id, document_id, width, height, scale_factor, action, created_at)
@@ -484,7 +490,27 @@ impl Storage {
                 ],
             )
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(())
+        Self::trim_history_rows(&tx, limit)?;
+        tx.commit().map_err(|e| CoreError::Storage(e.to_string()))
+    }
+
+    pub fn trim_history(&self, limit: NonZeroU32) -> CoreResult<()> {
+        Self::trim_history_rows(&self.conn, limit)
+    }
+
+    fn trim_history_rows(conn: &Connection, limit: NonZeroU32) -> CoreResult<()> {
+        conn.execute(
+            r#"
+            DELETE FROM history_entries WHERE rowid IN (
+                SELECT rowid FROM history_entries
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT -1 OFFSET ?1
+            )
+            "#,
+            params![i64::from(limit.get())],
+        )
+        .map(|_| ())
+        .map_err(|e| CoreError::Storage(e.to_string()))
     }
 
     pub fn list_history(&self, limit: usize) -> CoreResult<Vec<HistoryEntry>> {
@@ -494,7 +520,7 @@ impl Storage {
                 r#"
                 SELECT id, document_id, width, height, scale_factor, action, created_at
                 FROM history_entries
-                ORDER BY created_at DESC
+                ORDER BY created_at DESC, rowid DESC
                 LIMIT ?1
                 "#,
             )
@@ -612,19 +638,23 @@ impl Storage {
         }
     }
 
-    pub fn save_settings(&self, settings: &AppSettings) -> CoreResult<()> {
+    pub fn save_settings(&mut self, settings: &AppSettings) -> CoreResult<()> {
         let raw = serde_json::to_string(settings).map_err(|e| CoreError::Storage(e.to_string()))?;
-        self.conn
-            .execute(
-                r#"
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        tx.execute(
+            r#"
                 INSERT INTO settings (key, value_json)
                 VALUES ('app_settings', ?1)
                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
                 "#,
-                params![raw],
-            )
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(())
+            params![raw],
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Self::trim_history_rows(&tx, settings.capture_history_limit)?;
+        tx.commit().map_err(|e| CoreError::Storage(e.to_string()))
     }
 
     /// Removes unreferenced document rows and orphan/temp blob files on startup.
@@ -681,6 +711,100 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pxpaste_test_{prefix}_{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn capture_history_keeps_the_newest_entries_and_retains_pinned_images() {
+        let dir = temp_data_dir("capture_history");
+        let mut storage = Storage::open(&dir).unwrap();
+        let mut old_settings = serde_json::to_value(AppSettings::default()).unwrap();
+        old_settings
+            .as_object_mut()
+            .unwrap()
+            .remove("capture_history_limit");
+        storage
+            .conn
+            .execute(
+                "INSERT INTO settings (key, value_json) VALUES ('app_settings', ?1)",
+                params![old_settings.to_string()],
+            )
+            .unwrap();
+        let mut settings = storage.load_settings().unwrap();
+        assert_eq!(settings.capture_history_limit.get(), 500);
+
+        let new_document = || {
+            ImageDocument::new(
+                RgbaImage::new_filled(16, 12, [40, 120, 220, 255]),
+                LogicalRect::new(0.0, 0.0, 16.0, 12.0),
+                1.0,
+                vec![],
+            )
+        };
+        let pinned = new_document();
+        let expired = new_document();
+        let recent = new_document();
+        for doc in [&pinned, &expired, &recent] {
+            storage.save_document(doc).unwrap();
+        }
+        let pin = PinItem::new_image(
+            DEFAULT_GROUP_ID,
+            pinned.id.clone(),
+            16,
+            12,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+        );
+        storage.upsert_pin(&pin).unwrap();
+
+        let captured_at = Utc::now();
+        for index in 0..=500 {
+            let doc = match index {
+                0 => &pinned,
+                1 => &expired,
+                _ => &recent,
+            };
+            storage
+                .add_history_entry(
+                    &HistoryEntry {
+                        id: index.to_string(),
+                        document_id: doc.id.clone(),
+                        width: 16,
+                        height: 12,
+                        scale_factor: 1.0,
+                        action: "copy".into(),
+                        created_at: captured_at,
+                    },
+                    settings.capture_history_limit,
+                )
+                .unwrap();
+        }
+        let history = storage.list_history(1_000).unwrap();
+        assert_eq!(history.len(), 500);
+        assert_eq!(history.first().unwrap().id, "500");
+        assert_eq!(history.last().unwrap().id, "1");
+
+        settings.capture_history_limit = NonZeroU32::new(3).unwrap();
+        storage.save_settings(&settings).unwrap();
+        let ids: Vec<_> = storage
+            .list_history(1_000)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(ids, ["500", "499", "498"]);
+        assert_eq!(
+            storage.load_settings().unwrap().capture_history_limit.get(),
+            3
+        );
+        assert_eq!(storage.gc_orphan_blobs().unwrap(), 1);
+        assert!(storage.load_document(&pinned.id).is_ok());
+        assert!(storage.load_document(&recent.id).is_ok());
+        assert!(storage.load_document(&expired.id).is_err());
+
+        drop(storage);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

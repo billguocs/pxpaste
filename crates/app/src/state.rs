@@ -9,6 +9,7 @@ use parking_lot::{Mutex, RwLock};
 use pxpaste_core::ai_tasks::AiTaskManager;
 use pxpaste_core::document::{CaptureMetrics, CaptureSession, ImageDocument, RgbaImage};
 use pxpaste_core::geometry::LogicalRect;
+use pxpaste_core::pin::HistoryEntry;
 use pxpaste_core::settings::AppSettings;
 use pxpaste_core::storage::Storage;
 use pxpaste_media::recorder::{
@@ -106,8 +107,11 @@ impl AppState {
         let _ = std::fs::create_dir_all(&recordings_dir);
 
         let storage = Storage::open(&data_dir).map_err(|e| e.to_string())?;
+        let settings = storage.load_settings().map_err(|e| e.to_string())?;
+        storage
+            .trim_history(settings.capture_history_limit)
+            .map_err(|e| e.to_string())?;
         let orphan_blobs_cleaned = storage.gc_orphan_blobs().unwrap_or(0);
-        let settings = storage.load_settings().unwrap_or_default();
 
         Ok(Self {
             platform,
@@ -179,6 +183,14 @@ impl AppState {
             .map_err(|e| e.to_string())?;
         self.documents.write().insert(doc.id.clone(), doc);
         Ok(())
+    }
+
+    pub fn record_capture_history(&self, entry: &HistoryEntry) {
+        let mut storage = self.storage.lock();
+        let limit = self.settings.read().capture_history_limit;
+        if let Err(error) = storage.add_history_entry(entry, limit) {
+            tracing::warn!(%error, "could not record capture history");
+        }
     }
 }
 

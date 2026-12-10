@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 
 use iced::widget::{
     button, checkbox, column, container, image as iced_image, mouse_area, row, scrollable, slider,
@@ -22,6 +23,8 @@ use pxpaste_platform::{PermissionState, TtsVoiceInfo};
 
 use crate::i18n::{is_en, tr};
 use crate::theme_ui::{is_light_mode, palette};
+
+const HISTORY_PAGE_SIZE: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DashboardTab {
@@ -57,6 +60,7 @@ pub enum DashboardMessage {
     RestorePin(String),
     DeletePin(String),
     // History tab
+    SelectHistoryPage(usize),
     PinFromDoc(String),
     CopyDoc(String),
     SaveDoc(String),
@@ -103,6 +107,7 @@ pub enum DashboardMessage {
     MergeSyncRemote,
     ApplySyncMerged,
     // Settings tab
+    CaptureHistoryLimitChanged(String),
     ScCaptureChanged(String),
     ScCaptureCopyChanged(String),
     ScPinClipChanged(String),
@@ -137,6 +142,7 @@ pub struct DashboardState {
     pub groups: Vec<PinGroup>,
     pub pins: Vec<PinItem>,
     pub history: Vec<HistoryEntry>,
+    pub history_page: usize,
     pub history_thumbs: HashMap<String, iced_image::Handle>,
     pub new_group_name: String,
     pub toast: Option<String>,
@@ -177,7 +183,8 @@ pub struct DashboardState {
     pub sync_remote_json: String,
     pub sync_merge: Option<SyncMergeResult>,
 
-    // Settings draft text for comma-separated ignored apps
+    // Settings drafts
+    pub capture_history_limit_input: String,
     pub gestures_ignore_text: String,
 }
 
@@ -189,7 +196,6 @@ impl DashboardState {
         groups: Vec<PinGroup>,
         pins: Vec<PinItem>,
         history: Vec<HistoryEntry>,
-        history_thumbs: HashMap<String, iced_image::Handle>,
         tts_voices: Vec<TtsVoiceInfo>,
         barcode_formats: Vec<BarcodeFormatInfo>,
         visible_windows: Vec<WindowCandidate>,
@@ -202,6 +208,7 @@ impl DashboardState {
             .map(|h| h.document_id.clone())
             .unwrap_or_default();
         let gestures_ignore_text = settings.global_mouse_gestures.ignored_apps.join(", ");
+        let capture_history_limit_input = settings.capture_history_limit.to_string();
         Self {
             active_tab: DashboardTab::Overview,
             diagnostics,
@@ -209,7 +216,8 @@ impl DashboardState {
             groups,
             pins,
             history,
-            history_thumbs,
+            history_page: 0,
+            history_thumbs: HashMap::new(),
             new_group_name: String::new(),
             toast: None,
             selected_doc_id,
@@ -244,8 +252,20 @@ impl DashboardState {
             sync_local_json: String::new(),
             sync_remote_json: String::new(),
             sync_merge: None,
+            capture_history_limit_input,
             gestures_ignore_text,
         }
+    }
+
+    pub fn history_page_count(&self) -> usize {
+        self.history.len().div_ceil(HISTORY_PAGE_SIZE).max(1)
+    }
+
+    pub fn history_page_entries(&self) -> &[HistoryEntry] {
+        self.history
+            .chunks(HISTORY_PAGE_SIZE)
+            .nth(self.history_page)
+            .unwrap_or_default()
     }
 }
 
@@ -954,7 +974,7 @@ fn view_history(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 .style(txt_muted),
         ));
     } else {
-        for h in &st.history {
+        for h in st.history_page_entries() {
             let thumb: Element<'_, DashboardMessage> =
                 if let Some(handle) = st.history_thumbs.get(&h.document_id) {
                     iced_image::Image::new(handle.clone())
@@ -1015,7 +1035,47 @@ fn view_history(st: &DashboardState) -> Element<'_, DashboardMessage> {
         }
     }
 
-    column![header, list].spacing(14).into()
+    let mut content = column![header].spacing(14);
+    let page_count = st.history_page_count();
+    if page_count > 1 {
+        let page = st.history_page;
+        let mut navigation = row![].align_y(Alignment::Center).spacing(8);
+        if page > 0 {
+            navigation = navigation.push(dash_btn(
+                tr(lang, "首页", "First"),
+                false,
+                false,
+                DashboardMessage::SelectHistoryPage(0),
+            ));
+            navigation = navigation.push(dash_btn(
+                tr(lang, "上一页", "Previous"),
+                false,
+                false,
+                DashboardMessage::SelectHistoryPage(page - 1),
+            ));
+        }
+        navigation = navigation.push(
+            text(format!("{} / {page_count}", page + 1))
+                .size(12)
+                .style(txt_secondary),
+        );
+        if page + 1 < page_count {
+            navigation = navigation.push(dash_btn(
+                tr(lang, "下一页", "Next"),
+                false,
+                false,
+                DashboardMessage::SelectHistoryPage(page + 1),
+            ));
+            navigation = navigation.push(dash_btn(
+                tr(lang, "末页", "Last"),
+                false,
+                false,
+                DashboardMessage::SelectHistoryPage(page_count - 1),
+            ));
+        }
+        content = content.push(navigation);
+    }
+    content.push(list).into()
 }
 
 fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
@@ -1826,6 +1886,41 @@ fn view_settings(st: &DashboardState) -> Element<'_, DashboardMessage> {
         .spacing(4);
 
     let is_light = is_light_mode(&st.settings.theme_mode);
+    let history_card = card(
+        column![
+            text(tr(lang, "截图历史", "Capture History"))
+                .size(14)
+                .style(txt_primary),
+            labeled_input(
+                tr(lang, "最多保留条数", "Maximum Entries"),
+                &st.capture_history_limit_input,
+                DashboardMessage::CaptureHistoryLimitChanged,
+            ),
+            text(
+                if st
+                    .capture_history_limit_input
+                    .trim()
+                    .parse::<NonZeroU32>()
+                    .is_ok()
+                {
+                    tr(
+                        lang,
+                        "保存设置后，超出上限的最旧记录会被移除。",
+                        "Saving settings removes the oldest entries above the limit.",
+                    )
+                } else {
+                    tr(
+                        lang,
+                        "请输入大于 0 的整数。",
+                        "Enter a whole number greater than 0.",
+                    )
+                }
+            )
+            .size(12)
+            .style(txt_muted),
+        ]
+        .spacing(8),
+    );
     let lang_card = card(
         column![
             text(tr(lang, "界面语言与外观主题", "Language & Appearance"))
@@ -2062,9 +2157,16 @@ fn view_settings(st: &DashboardState) -> Element<'_, DashboardMessage> {
         .spacing(8),
     );
 
-    column![header, lang_card, hotkeys_card, export_card, ai_card]
-        .spacing(14)
-        .into()
+    column![
+        header,
+        lang_card,
+        history_card,
+        hotkeys_card,
+        export_card,
+        ai_card
+    ]
+    .spacing(14)
+    .into()
 }
 
 fn pin_summary(lang: &str, p: &PinItem) -> String {

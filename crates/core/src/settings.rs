@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use serde::{Deserialize, Serialize};
 
 use crate::pin::DEFAULT_GROUP_ID;
@@ -193,6 +195,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_capture_history_limit() -> NonZeroU32 {
+    NonZeroU32::new(500).unwrap()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default = "default_language")]
@@ -206,6 +212,8 @@ pub struct AppSettings {
     pub active_group_id: String,
     pub restore_pins_on_startup: bool,
     pub copy_color_uppercase_hex: bool,
+    #[serde(default = "default_capture_history_limit")]
+    pub capture_history_limit: NonZeroU32,
     #[serde(default = "default_ocr_language")]
     pub ocr_language: String,
     #[serde(default = "default_ocr_model_profile")]
@@ -238,6 +246,7 @@ impl Default for AppSettings {
             active_group_id: DEFAULT_GROUP_ID.to_string(),
             restore_pins_on_startup: true,
             copy_color_uppercase_hex: true,
+            capture_history_limit: default_capture_history_limit(),
             ocr_language: default_ocr_language(),
             ocr_model_profile: default_ocr_model_profile(),
             arrow_double_click_note: true,

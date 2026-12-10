@@ -618,12 +618,12 @@ impl DesktopApp {
         open_task.discard()
     }
 
-    fn load_history_thumbs(
-        &self,
-        history: &[pxpaste_core::pin::HistoryEntry],
-    ) -> HashMap<String, iced_image::Handle> {
+    fn refresh_history_thumbs(&mut self, win_id: window::Id) {
+        let Some(WindowKind::Dashboard(dashboard)) = self.windows.get(&win_id) else {
+            return;
+        };
         let mut thumbs = HashMap::new();
-        for h in history.iter().take(12) {
+        for h in dashboard.history_page_entries() {
             if let Ok(doc) = self.state.load_document_uncached(&h.document_id) {
                 let comp = composite_document(&doc);
                 let small = downscale_rgba_fit(&comp, 320, 180);
@@ -633,7 +633,9 @@ impl DesktopApp {
                 );
             }
         }
-        thumbs
+        if let Some(WindowKind::Dashboard(dashboard)) = self.windows.get_mut(&win_id) {
+            dashboard.history_thumbs = thumbs;
+        }
     }
 
     fn prune_unused_memory(&self) {
@@ -662,21 +664,17 @@ impl DesktopApp {
         }
     }
 
-    fn build_dashboard_state(&self, include_thumbs: bool) -> DashboardState {
+    fn build_dashboard_state(&self) -> DashboardState {
         let diag = ops::get_diagnostics(&self.state);
         let settings = self.state.settings.read().clone();
         let storage = self.state.storage.lock();
         let groups = storage.list_pin_groups().unwrap_or_default();
         let pins = storage.list_pins(true).unwrap_or_default();
-        let history = storage.list_history(30).unwrap_or_default();
+        let history = storage
+            .list_history(settings.capture_history_limit.get() as usize)
+            .unwrap_or_default();
         let reg_hist = storage.list_region_history(20).unwrap_or_default();
         drop(storage);
-
-        let thumbs = if include_thumbs {
-            self.load_history_thumbs(&history)
-        } else {
-            HashMap::new()
-        };
 
         let tts_voices = self.state.platform.list_tts_voices().unwrap_or_default();
         let bc_formats = supported_barcode_formats();
@@ -694,7 +692,6 @@ impl DesktopApp {
             groups,
             pins,
             history,
-            thumbs,
             tts_voices,
             bc_formats,
             visible_windows,
@@ -712,14 +709,15 @@ impl DesktopApp {
             self.windows.get(&dash_id),
             Some(WindowKind::Dashboard(d)) if d.active_tab == DashboardTab::History
         );
-        let fresh = self.build_dashboard_state(on_history);
+        let fresh = self.build_dashboard_state();
         if let Some(WindowKind::Dashboard(existing)) = self.windows.get_mut(&dash_id) {
             existing.diagnostics = fresh.diagnostics;
             existing.settings = fresh.settings;
             existing.groups = fresh.groups;
             existing.pins = fresh.pins;
             existing.history = fresh.history;
-            existing.history_thumbs = fresh.history_thumbs;
+            existing.history_page = existing.history_page.min(existing.history_page_count() - 1);
+            existing.history_thumbs.clear();
             existing.visible_windows = fresh.visible_windows;
             existing.region_history = fresh.region_history;
             existing.recoverable_recs = fresh.recoverable_recs;
@@ -735,6 +733,9 @@ impl DesktopApp {
                 }
                 existing.selected_doc_id = fresh.selected_doc_id;
             }
+        }
+        if on_history {
+            self.refresh_history_thumbs(dash_id);
         }
     }
 
@@ -1772,24 +1773,12 @@ impl DesktopApp {
 
         match msg {
             DashboardMessage::SelectTab(tab) => {
-                let hist_for_thumbs = if tab == DashboardTab::History {
-                    self.windows.get(&win_id).and_then(|wk| match wk {
-                        WindowKind::Dashboard(d) if d.history_thumbs.is_empty() => {
-                            Some(d.history.clone())
-                        }
-                        _ => None,
-                    })
-                } else {
-                    None
-                };
-                let loaded_thumbs = hist_for_thumbs.map(|h| self.load_history_thumbs(&h));
+                let mut load_thumbs = false;
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
                     d.active_tab = tab;
                     d.toast = None;
                     if tab == DashboardTab::History {
-                        if let Some(t) = loaded_thumbs {
-                            d.history_thumbs = t;
-                        }
+                        load_thumbs = d.history_thumbs.is_empty();
                     } else {
                         d.history_thumbs.clear();
                     }
@@ -1797,7 +1786,17 @@ impl DesktopApp {
                         d.preview_handle = None;
                     }
                 }
+                if load_thumbs {
+                    self.refresh_history_thumbs(win_id);
+                }
                 self.prune_unused_memory();
+                Task::none()
+            }
+            DashboardMessage::SelectHistoryPage(page) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.history_page = page.min(d.history_page_count() - 1);
+                }
+                self.refresh_history_thumbs(win_id);
                 Task::none()
             }
             DashboardMessage::Refresh => {
@@ -2528,6 +2527,12 @@ impl DesktopApp {
             }
 
             // Settings edits
+            DashboardMessage::CaptureHistoryLimitChanged(input) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.capture_history_limit_input = input;
+                }
+                Task::none()
+            }
             DashboardMessage::ScCaptureChanged(v) => {
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
                     d.settings.shortcuts.capture = v;
@@ -2634,6 +2639,17 @@ impl DesktopApp {
                 let updated = match self.windows.get(&win_id) {
                     Some(WindowKind::Dashboard(d)) => {
                         let mut cfg = d.settings.clone();
+                        let Ok(limit) = d.capture_history_limit_input.trim().parse() else {
+                            let message = tr(
+                                &cfg.language,
+                                "截图历史条数必须是大于 0 的整数。",
+                                "Enter a capture history limit greater than 0.",
+                            )
+                            .to_string();
+                            set_toast(self, message);
+                            return Task::none();
+                        };
+                        cfg.capture_history_limit = limit;
                         cfg.global_mouse_gestures.ignored_apps = d
                             .gestures_ignore_text
                             .split(',')
@@ -2644,6 +2660,8 @@ impl DesktopApp {
                     }
                     _ => return Task::none(),
                 };
+                let history_limit_changed = updated.capture_history_limit
+                    != self.state.settings.read().capture_history_limit;
                 match ops::save_settings(&self.state, updated) {
                     Ok(saved) => {
                         if let Some(ref mut hk) = self.hotkeys {
@@ -2652,6 +2670,13 @@ impl DesktopApp {
                         self.sync_context_escape();
                         self.sync_tray_and_language(&saved);
                         self.sync_theme_everywhere(&saved.theme_mode);
+                        if history_limit_changed {
+                            self.refresh_open_dashboard();
+                            self.prune_unused_memory();
+                        }
+                        if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                            d.capture_history_limit_input = saved.capture_history_limit.to_string();
+                        }
                         set_toast(
                             self,
                             tr(&saved.language, "设置已保存并生效", "Settings saved").into(),
@@ -3283,7 +3308,7 @@ impl DesktopApp {
                     self.refresh_open_dashboard();
                     return window::minimize(id, false).chain(window::gain_focus(id));
                 }
-                let dash_state = self.build_dashboard_state(false);
+                let dash_state = self.build_dashboard_state();
                 #[cfg(target_os = "windows")]
                 let platform_specific = window::settings::PlatformSpecific {
                     drag_and_drop: false,

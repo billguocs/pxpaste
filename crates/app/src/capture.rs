@@ -311,7 +311,7 @@ pub fn commit_capture_operation(
         action: action_name.to_string(),
         created_at: Utc::now(),
     };
-    let _ = state.storage.lock().add_history_entry(&history_entry);
+    state.record_capture_history(&history_entry);
 
     let mut created_pin = None;
     let mut saved_bytes = None;
