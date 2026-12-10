@@ -403,7 +403,7 @@ mod tests {
     #[test]
     fn decodes_light_code128_on_dark_background() {
         let mut image = render_barcode(BarcodeFormat::CODE_128, "004271", 360, 100);
-        for pixel in image.pixels.chunks_exact_mut(4) {
+        for pixel in image.pixels.as_chunks_mut::<4>().0 {
             for color in &mut pixel[..3] {
                 *color = 255 - *color;
             }
