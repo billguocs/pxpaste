@@ -24,6 +24,7 @@ use pxpaste_media::pdf::PdfPagePreset;
 use pxpaste_media::recorder::RecordingSegmentManifest;
 use pxpaste_platform::{PermissionState, TtsVoiceInfo};
 
+use crate::hotkeys::CaptureShortcutStatus;
 use crate::i18n::{is_en, tr};
 use crate::theme_ui::{is_light_mode, palette};
 
@@ -114,6 +115,8 @@ pub enum DashboardMessage {
     OpenDeveloperProfile,
     // Overview
     CaptureRegion,
+    ShowFirstUseGuide,
+    DismissFirstUseGuide,
     CaptureAndCopy,
     PinClipboard,
     RestoreLastClosed,
@@ -137,6 +140,9 @@ pub enum DashboardMessage {
     CopyDoc(String),
     SaveDoc(String),
     DeleteHistory(String),
+    ShowRecentlyDeleted(bool),
+    SelectRecentlyDeletedPage(usize),
+    RestoreDeletedHistoryEntry(String),
     // Studio tab
     SelectStudioDoc(String),
     RunOcr,
@@ -215,6 +221,10 @@ pub enum DashboardMessage {
 pub struct DashboardState {
     pub active_tab: DashboardTab,
     pub diagnostics: DiagnosticsSnapshot,
+    pub show_first_use_guide: bool,
+    pub first_use_capture_copied: bool,
+    pub capture_shortcut_status: CaptureShortcutStatus,
+    pub active_capture_shortcut: String,
     pub settings: AppSettings,
     pub groups: Vec<PinGroup>,
     pub pins: Vec<PinItem>,
@@ -225,6 +235,10 @@ pub struct DashboardState {
     history_matches: Vec<usize>,
     history_selection: Option<usize>,
     pub history_thumbs: HashMap<String, iced_image::Handle>,
+    pub showing_recently_deleted: bool,
+    pub recently_deleted: Vec<HistoryEntry>,
+    pub recently_deleted_page: usize,
+    pub recently_deleted_error: Option<String>,
     pub new_group_name: String,
     pub toast: Option<String>,
 
@@ -292,10 +306,15 @@ impl DashboardState {
             .unwrap_or_default();
         let gestures_ignore_text = settings.global_mouse_gestures.ignored_apps.join(", ");
         let capture_history_limit_input = settings.capture_history_limit.to_string();
+        let active_capture_shortcut = settings.shortcuts.capture.clone();
         let history_matches = (0..history.len()).collect();
         let history_selection = (!history.is_empty()).then_some(0);
         Self {
             active_tab: DashboardTab::Overview,
+            show_first_use_guide: false,
+            first_use_capture_copied: false,
+            capture_shortcut_status: CaptureShortcutStatus::default(),
+            active_capture_shortcut,
             diagnostics,
             settings,
             groups,
@@ -307,6 +326,10 @@ impl DashboardState {
             history_matches,
             history_selection,
             history_thumbs: HashMap::new(),
+            showing_recently_deleted: false,
+            recently_deleted: Vec::new(),
+            recently_deleted_page: 0,
+            recently_deleted_error: None,
             new_group_name: String::new(),
             toast: None,
             selected_doc_id,
@@ -362,6 +385,38 @@ impl DashboardState {
             .unwrap_or_default()
             .iter()
             .map(|&index| &self.history[index])
+    }
+
+    fn recently_deleted_page_count(&self) -> usize {
+        self.recently_deleted
+            .len()
+            .div_ceil(HISTORY_PAGE_SIZE)
+            .max(1)
+    }
+
+    pub fn select_recently_deleted_page(&mut self, page: usize) {
+        self.recently_deleted_page = page.min(self.recently_deleted_page_count() - 1);
+    }
+
+    fn recently_deleted_page_entries(&self) -> impl Iterator<Item = &HistoryEntry> {
+        self.recently_deleted
+            .chunks(HISTORY_PAGE_SIZE)
+            .nth(self.recently_deleted_page)
+            .unwrap_or_default()
+            .iter()
+    }
+
+    pub fn visible_history_entries(&self) -> impl Iterator<Item = &HistoryEntry> {
+        let active = (!self.showing_recently_deleted)
+            .then(|| self.history_page_entries())
+            .into_iter()
+            .flatten();
+        let deleted = self
+            .showing_recently_deleted
+            .then(|| self.recently_deleted_page_entries())
+            .into_iter()
+            .flatten();
+        active.chain(deleted)
     }
 
     pub fn selected_history_entry(&self) -> Option<&HistoryEntry> {
@@ -605,6 +660,7 @@ pub fn view_dashboard(st: &DashboardState) -> Element<'_, DashboardMessage> {
     let body: Element<'_, DashboardMessage> = match st.active_tab {
         DashboardTab::Overview => view_overview(st),
         DashboardTab::Pins => view_pins(st),
+        DashboardTab::History if st.showing_recently_deleted => view_recently_deleted(st),
         DashboardTab::History => view_history(st),
         DashboardTab::Studio => view_studio(st),
         DashboardTab::Tools => view_tools(st),
@@ -679,6 +735,149 @@ pub fn view_dashboard(st: &DashboardState) -> Element<'_, DashboardMessage> {
     .into()
 }
 
+fn capture_shortcut_status_text(lang: &str, status: CaptureShortcutStatus) -> &str {
+    match status {
+        CaptureShortcutStatus::Registered => tr(
+            lang,
+            "区域截图快捷键已在系统注册。",
+            "The capture shortcut is registered with the system.",
+        ),
+        CaptureShortcutStatus::Disabled => tr(
+            lang,
+            "区域截图快捷键未设置；仍可用截图按钮。",
+            "No capture shortcut is set. You can still use the capture button.",
+        ),
+        CaptureShortcutStatus::Invalid => tr(
+            lang,
+            "区域截图快捷键格式无效。请输入一个主键，可加修饰键。",
+            "The capture shortcut is invalid. Enter one main key, with optional modifiers.",
+        ),
+        CaptureShortcutStatus::Rejected => tr(
+            lang,
+            "系统未接受区域截图快捷键。它可能已被占用或保留；请换一组再试。",
+            "The system rejected the capture shortcut. It may be in use or reserved; try another combination.",
+        ),
+        CaptureShortcutStatus::Unavailable => tr(
+            lang,
+            "无法初始化全局快捷键，暂不能检查冲突。请用截图按钮。",
+            "Global shortcuts could not start, so conflicts cannot be checked. Use the capture button.",
+        ),
+    }
+}
+
+fn view_first_use_guide(st: &DashboardState) -> Element<'_, DashboardMessage> {
+    let lang = &st.settings.language;
+    let shortcut = st.active_capture_shortcut.trim();
+    let permission_needed = matches!(
+        st.diagnostics.permissions.screen_recording,
+        PermissionState::Denied | PermissionState::NotDetermined
+    );
+    let paste_key = if st.diagnostics.permissions.platform == "macos" {
+        "⌘+V"
+    } else {
+        "Ctrl+V"
+    };
+    let key_instruction = if st.capture_shortcut_status == CaptureShortcutStatus::Registered {
+        if is_en(lang) {
+            format!("1. Press {shortcut}, or choose Try a Screenshot below.")
+        } else {
+            format!("1. 按 {shortcut}，也可点下方的「试着截图」。")
+        }
+    } else {
+        tr(
+            lang,
+            "1. 点下方的「试着截图」，也可在设置里修改快捷键后再试。",
+            "1. Choose Try a Screenshot below, or change the shortcut in Settings.",
+        )
+        .to_string()
+    };
+    let paste_instruction = if is_en(lang) {
+        format!("3. Switch to an app that accepts images and press {paste_key}.")
+    } else {
+        format!("3. 切换到支持图片的应用，按 {paste_key} 粘贴。")
+    };
+
+    let mut guide = column![
+        text(tr(lang, "第一次截图", "Your First Screenshot"))
+            .size(17)
+            .style(txt_primary),
+        text(key_instruction).size(13).style(txt_primary),
+        text(tr(
+            lang,
+            "2. 拖动框选，按 Enter 复制；按 Esc 取消。",
+            "2. Drag to select an area. Press Enter to copy or Esc to cancel.",
+        ))
+        .size(13)
+        .style(txt_primary),
+        text(paste_instruction).size(13).style(txt_primary),
+        text(capture_shortcut_status_text(
+            lang,
+            st.capture_shortcut_status
+        ))
+        .size(12)
+        .style(txt_muted),
+    ]
+    .spacing(8);
+
+    let primary_action = if permission_needed {
+        guide = guide.push(text(tr(
+            lang,
+            "macOS 如未弹出提示，请在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」允许 PxPaste，再回来重试；必要时重启 PxPaste。",
+            "On macOS, if no prompt appears, allow PxPaste in System Settings → Privacy & Security → Screen & System Audio Recording. Then retry; restart PxPaste if needed.",
+        )).size(12).style(txt_secondary));
+        dash_btn(
+            tr(lang, "申请截图权限", "Request Capture Permission"),
+            true,
+            false,
+            DashboardMessage::RequestScreenPermission,
+        )
+    } else {
+        dash_btn(
+            tr(lang, "试着截图", "Try a Screenshot"),
+            true,
+            false,
+            DashboardMessage::CaptureRegion,
+        )
+    };
+
+    if st.first_use_capture_copied {
+        guide = guide.push(
+            text(tr(
+                lang,
+                "截图已复制到剪贴板。粘贴成功后，回来点「完成」。",
+                "The screenshot is on the clipboard. After pasting it, choose Done here.",
+            ))
+            .size(13)
+            .style(txt_primary),
+        );
+    }
+
+    card(
+        guide.push(
+            row![
+                primary_action,
+                dash_btn(
+                    tr(lang, "修改快捷键", "Change Shortcut"),
+                    false,
+                    false,
+                    DashboardMessage::SelectTab(DashboardTab::Settings)
+                ),
+                dash_btn(
+                    if st.first_use_capture_copied {
+                        tr(lang, "完成", "Done")
+                    } else {
+                        tr(lang, "跳过", "Skip")
+                    },
+                    false,
+                    false,
+                    DashboardMessage::DismissFirstUseGuide
+                ),
+            ]
+            .spacing(8),
+        ),
+    )
+}
+
 fn view_overview(st: &DashboardState) -> Element<'_, DashboardMessage> {
     let lang = &st.settings.language;
     let d = &st.diagnostics;
@@ -706,12 +905,19 @@ fn view_overview(st: &DashboardState) -> Element<'_, DashboardMessage> {
         .spacing(4),
         Space::new().width(Length::Fill),
         dash_btn(
+            tr(lang, "新手引导", "First-Use Guide"),
+            false,
+            false,
+            DashboardMessage::ShowFirstUseGuide
+        ),
+        dash_btn(
             tr(lang, "刷新", "Refresh"),
             false,
             false,
             DashboardMessage::Refresh
         ),
     ]
+    .spacing(8)
     .align_y(Alignment::Center);
 
     let actions_card = card(
@@ -879,8 +1085,14 @@ fn view_overview(st: &DashboardState) -> Element<'_, DashboardMessage> {
         .spacing(8),
     );
 
-    column![header, actions_card, stats_row, card(mon_col), runtime_card]
-        .spacing(14)
+    let mut body = column![header].spacing(14);
+    if st.show_first_use_guide {
+        body = body.push(view_first_use_guide(st));
+    }
+    body.push(actions_card)
+        .push(stats_row)
+        .push(card(mon_col))
+        .push(runtime_card)
         .into()
 }
 
@@ -1122,6 +1334,12 @@ fn view_history(st: &DashboardState) -> Element<'_, DashboardMessage> {
         .spacing(4),
         Space::new().width(Length::Fill),
         dash_btn(
+            tr(lang, "最近删除", "Recently Deleted"),
+            false,
+            false,
+            DashboardMessage::ShowRecentlyDeleted(true),
+        ),
+        dash_btn(
             tr(lang, "撤销移除", "Undo Removal"),
             false,
             false,
@@ -1347,6 +1565,165 @@ fn view_history(st: &DashboardState) -> Element<'_, DashboardMessage> {
         return content.push(list).into();
     }
     content
+        .push(
+            scrollable(list)
+                .id(history_scroll_id())
+                .width(Length::Fill)
+                .height(Length::Fixed(410.0)),
+        )
+        .into()
+}
+
+fn view_recently_deleted(st: &DashboardState) -> Element<'_, DashboardMessage> {
+    let lang = &st.settings.language;
+    let page = st.recently_deleted_page;
+    let page_count = st.recently_deleted_page_count();
+    let header = row![
+        column![
+            text(tr(lang, "最近删除", "Recently Deleted"))
+                .size(20)
+                .style(txt_primary),
+            text(tr(
+                lang,
+                "按移除时间排序，可单独恢复截图。不自动永久删除。",
+                "Most recently removed first. Restore individual captures; nothing is purged automatically.",
+            ))
+            .size(12.5)
+            .style(txt_muted),
+        ]
+        .spacing(4),
+        Space::new().width(Length::Fill),
+        dash_btn(
+            tr(lang, "返回截图历史", "Back to History"),
+            false,
+            false,
+            DashboardMessage::ShowRecentlyDeleted(false),
+        ),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    let mut content = column![header].spacing(10);
+    if let Some(error) = st.recently_deleted_error.as_ref() {
+        return content
+            .push(card(
+                row![
+                    text(format!(
+                        "{} · {error}",
+                        tr(lang, "无法读取最近删除", "Could not load recently deleted")
+                    ))
+                    .width(Length::Fill)
+                    .style(txt_muted),
+                    dash_btn(
+                        tr(lang, "重试", "Retry"),
+                        false,
+                        false,
+                        DashboardMessage::Refresh,
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ))
+            .into();
+    }
+    if st.recently_deleted.is_empty() {
+        return content
+            .push(card(
+                text(tr(
+                    lang,
+                    "暂无移除的截图。手动移除或清理的截图会在这里显示。",
+                    "No deleted captures. Captures removed individually or during cleanup appear here.",
+                ))
+                .size(13)
+                .style(txt_muted),
+            ))
+            .into();
+    }
+
+    let mut navigation = row![text(format!(
+        "{} · {}",
+        tr(lang, "移除的截图", "Removed captures"),
+        st.recently_deleted.len()
+    ))
+    .size(12)
+    .style(txt_muted)]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if page_count > 1 {
+        if page > 0 {
+            navigation = navigation.push(dash_btn(
+                tr(lang, "上一页", "Previous"),
+                false,
+                false,
+                DashboardMessage::SelectRecentlyDeletedPage(page - 1),
+            ));
+        }
+        navigation = navigation.push(text(format!("{} / {page_count}", page + 1)).size(12));
+        if page + 1 < page_count {
+            navigation = navigation.push(dash_btn(
+                tr(lang, "下一页", "Next"),
+                false,
+                false,
+                DashboardMessage::SelectRecentlyDeletedPage(page + 1),
+            ));
+        }
+    }
+    let mut list = column![].spacing(10);
+    for entry in st.recently_deleted_page_entries() {
+        let thumb: Element<'_, DashboardMessage> =
+            if let Some(handle) = st.history_thumbs.get(&entry.document_id) {
+                iced_image::Image::new(handle.clone())
+                    .width(Length::Fixed(120.0))
+                    .height(Length::Fixed(72.0))
+                    .into()
+            } else {
+                container(
+                    text(tr(lang, "无预览", "No preview"))
+                        .size(11)
+                        .style(txt_muted),
+                )
+                .center_x(Length::Fixed(120.0))
+                .center_y(Length::Fixed(72.0))
+                .style(sub_row_style)
+                .into()
+            };
+        let kind = if entry.action.starts_with("longshot_") {
+            tr(lang, "长截图", "Scrolling capture")
+        } else {
+            tr(lang, "截图", "Capture")
+        };
+        let captured_at = entry
+            .created_at
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M:%S");
+        list = list.push(card(
+            row![
+                thumb,
+                column![
+                    text(format!("{kind} · {}×{} px", entry.width, entry.height))
+                        .size(13.5)
+                        .style(txt_primary),
+                    text(format!(
+                        "{} · {captured_at}",
+                        tr(lang, "拍摄时间", "Captured")
+                    ))
+                    .size(11.5)
+                    .style(txt_muted),
+                ]
+                .spacing(4),
+                Space::new().width(Length::Fill),
+                dash_btn(
+                    tr(lang, "恢复", "Restore"),
+                    true,
+                    false,
+                    DashboardMessage::RestoreDeletedHistoryEntry(entry.id.clone()),
+                ),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        ));
+    }
+    content
+        .push(navigation)
         .push(
             scrollable(list)
                 .id(history_scroll_id())
@@ -2210,20 +2587,23 @@ fn view_settings(st: &DashboardState) -> Element<'_, DashboardMessage> {
     let lang = &st.settings.language;
     let sc = &st.settings.shortcuts;
 
-    let header =
-        column![
-        text(tr(lang, "偏好设置与全局快捷键", "Settings & Global Shortcuts"))
-            .size(20)
-            .style(txt_primary),
+    let header = column![
         text(tr(
             lang,
-            "设置保存后立即生效并持久写入本地数据库，热键冲突时自动保留有效绑定。",
-            "Settings apply immediately and persist locally; invalid hotkeys report errors safely.",
+            "偏好设置与全局快捷键",
+            "Settings & Global Shortcuts"
+        ))
+        .size(20)
+        .style(txt_primary),
+        text(tr(
+            lang,
+            "点击「保存设置」将更改保存在本机。",
+            "Use Save Settings to keep changes on this device.",
         ))
         .size(12.5)
         .style(txt_muted),
     ]
-        .spacing(4);
+    .spacing(4);
 
     let is_light = is_light_mode(&st.settings.theme_mode);
     let parsed_limit = st.capture_history_limit_input.trim().parse::<NonZeroU32>();
@@ -2387,6 +2767,18 @@ fn view_settings(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 tr(lang, "显示 / 隐藏分组贴图", "Toggle Group Pins"),
                 &sc.toggle_pins_visibility,
                 DashboardMessage::ScToggleChanged,
+            ),
+            text(capture_shortcut_status_text(
+                lang,
+                st.capture_shortcut_status
+            ))
+            .size(12)
+            .style(txt_muted),
+            dash_btn(
+                tr(lang, "保存设置", "Save Settings"),
+                true,
+                false,
+                DashboardMessage::SaveSettings,
             ),
         ]
         .spacing(8),

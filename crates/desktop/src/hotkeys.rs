@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -17,11 +17,22 @@ pub enum HotkeyAction {
     ContextEscape,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureShortcutStatus {
+    Registered,
+    Disabled,
+    Invalid,
+    Rejected,
+    #[default]
+    Unavailable,
+}
+
 pub struct NativeHotkeys {
     manager: GlobalHotKeyManager,
     registered: Vec<HotKey>,
     id_to_action: HashMap<u32, HotkeyAction>,
     context_escape: Option<HotKey>,
+    capture_status: CaptureShortcutStatus,
 }
 
 impl NativeHotkeys {
@@ -41,6 +52,7 @@ impl NativeHotkeys {
             registered: Vec::new(),
             id_to_action: HashMap::new(),
             context_escape: None,
+            capture_status: CaptureShortcutStatus::Disabled,
         };
         this.apply_shortcuts(shortcuts);
         Ok(this)
@@ -76,31 +88,25 @@ impl NativeHotkeys {
             self.id_to_action.clear();
         }
 
-        let bindings = [
-            (HotkeyAction::Capture, shortcuts.capture.as_str()),
-            (
-                HotkeyAction::CaptureAndCopy,
-                shortcuts.capture_and_copy.as_str(),
-            ),
-            (HotkeyAction::PinClipboard, shortcuts.pin_clipboard.as_str()),
-            (
-                HotkeyAction::RestoreLastClosed,
-                shortcuts.restore_last_closed.as_str(),
-            ),
-            (
-                HotkeyAction::TogglePinsVisibility,
-                shortcuts.toggle_pins_visibility.as_str(),
-            ),
-        ];
-
-        for (action, raw) in bindings {
+        self.capture_status = CaptureShortcutStatus::Disabled;
+        for (action, raw) in bindings(shortcuts) {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 continue;
             }
             match parse_hotkey(trimmed) {
+                Ok(hk) if self.id_to_action.contains_key(&hk.id()) => {
+                    warn!(
+                        shortcut = trimmed,
+                        ?action,
+                        "binding duplicates an active shortcut"
+                    );
+                }
                 Ok(hk) => match self.manager.register(hk) {
                     Ok(()) => {
+                        if action == HotkeyAction::Capture {
+                            self.capture_status = CaptureShortcutStatus::Registered;
+                        }
                         info!(
                             shortcut = trimmed,
                             ?action,
@@ -111,19 +117,67 @@ impl NativeHotkeys {
                         self.registered.push(hk);
                     }
                     Err(err) => {
+                        if action == HotkeyAction::Capture {
+                            self.capture_status = CaptureShortcutStatus::Rejected;
+                        }
                         warn!(shortcut = trimmed, ?action, error = %err, "failed to register global hotkey");
                     }
                 },
                 Err(err) => {
+                    if action == HotkeyAction::Capture {
+                        self.capture_status = CaptureShortcutStatus::Invalid;
+                    }
                     warn!(shortcut = trimmed, ?action, error = %err, "invalid shortcut string");
                 }
             }
         }
     }
 
+    pub fn capture_status(&self) -> CaptureShortcutStatus {
+        self.capture_status
+    }
+
     pub fn action_for_id(&self, id: u32) -> Option<HotkeyAction> {
         self.id_to_action.get(&id).copied()
     }
+}
+
+fn bindings(shortcuts: &ShortcutSettings) -> [(HotkeyAction, &str); 5] {
+    [
+        (HotkeyAction::Capture, &shortcuts.capture),
+        (HotkeyAction::CaptureAndCopy, &shortcuts.capture_and_copy),
+        (HotkeyAction::PinClipboard, &shortcuts.pin_clipboard),
+        (
+            HotkeyAction::RestoreLastClosed,
+            &shortcuts.restore_last_closed,
+        ),
+        (
+            HotkeyAction::TogglePinsVisibility,
+            &shortcuts.toggle_pins_visibility,
+        ),
+    ]
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ShortcutEditError {
+    Invalid(String),
+    Duplicate(String),
+}
+
+pub fn validate_shortcut_edit(shortcuts: &ShortcutSettings) -> Result<(), ShortcutEditError> {
+    let mut ids = HashSet::new();
+    for (_, raw) in bindings(shortcuts) {
+        let shortcut = raw.trim();
+        if shortcut.is_empty() {
+            continue;
+        }
+        let key =
+            parse_hotkey(shortcut).map_err(|_| ShortcutEditError::Invalid(shortcut.to_string()))?;
+        if !ids.insert(key.id()) {
+            return Err(ShortcutEditError::Duplicate(shortcut.to_string()));
+        }
+    }
+    Ok(())
 }
 
 pub fn parse_hotkey(spec: &str) -> Result<HotKey, String> {
@@ -139,7 +193,9 @@ pub fn parse_hotkey(spec: &str) -> Result<HotKey, String> {
             other => {
                 let code = parse_code(other)
                     .ok_or_else(|| format!("unsupported key token '{token}' in '{spec}'"))?;
-                key_code = Some(code);
+                if key_code.replace(code).is_some() {
+                    return Err(format!("more than one primary key in shortcut '{spec}'"));
+                }
             }
         }
     }
@@ -221,5 +277,26 @@ mod tests {
         assert_eq!(mac.key, Code::KeyR);
 
         assert!(parse_hotkey("Ctrl+Shift+").is_err());
+        assert!(parse_hotkey("Ctrl+A+B").is_err());
+    }
+
+    #[test]
+    fn equivalent_shortcuts_cannot_be_assigned_to_multiple_actions() {
+        let mut shortcuts = ShortcutSettings {
+            capture: "Ctrl+Alt+F5".into(),
+            capture_and_copy: " option + control + f5 ".into(),
+            ..ShortcutSettings::default()
+        };
+        assert_eq!(
+            validate_shortcut_edit(&shortcuts),
+            Err(ShortcutEditError::Duplicate("option + control + f5".into()))
+        );
+        shortcuts.capture_and_copy.clear();
+        assert_eq!(validate_shortcut_edit(&shortcuts), Ok(()));
+        shortcuts.capture = "Ctrl+Nonsense".into();
+        assert_eq!(
+            validate_shortcut_edit(&shortcuts),
+            Err(ShortcutEditError::Invalid("Ctrl+Nonsense".into()))
+        );
     }
 }
