@@ -869,7 +869,7 @@ mod tests {
     #[test]
     fn history_only_moves_on_explicit_cleanup_and_can_be_restored_after_restart() {
         let dir = temp_data_dir("capture_history");
-        let mut storage = Storage::open(&dir).unwrap();
+        let storage = Storage::open(&dir).unwrap();
         let mut old_settings = serde_json::to_value(AppSettings::default()).unwrap();
         old_settings
             .as_object_mut()
