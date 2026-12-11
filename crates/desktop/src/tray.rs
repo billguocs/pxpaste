@@ -163,12 +163,39 @@ fn build_menu(settings: &AppSettings) -> Result<Menu, String> {
     Ok(menu)
 }
 
-fn load_tray_icon() -> Result<Icon, String> {
+fn load_tray_icon(copied: bool) -> Result<Icon, String> {
     const ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/32x32.png");
-    let decoded = image::load_from_memory_with_format(ICON_PNG, image::ImageFormat::Png)
+    let mut decoded = image::load_from_memory_with_format(ICON_PNG, image::ImageFormat::Png)
         .map_err(|e| format!("decode tray icon png: {e}"))?
         .to_rgba8();
     let (w, h) = decoded.dimensions();
+    if copied && w == 32 && h == 32 {
+        // A small badge in the notification area acknowledges copying without
+        // opening a window, taking focus, or delaying the user's next paste.
+        for y in 15..32 {
+            for x in 15..32 {
+                let dx = x as i32 - 23;
+                let dy = y as i32 - 23;
+                if dx * dx + dy * dy <= 64 {
+                    decoded.put_pixel(x, y, image::Rgba([4, 120, 87, 255]));
+                }
+            }
+        }
+        for (x, y) in [
+            (19, 23),
+            (20, 24),
+            (21, 25),
+            (22, 26),
+            (23, 25),
+            (24, 24),
+            (25, 23),
+            (26, 22),
+            (27, 21),
+        ] {
+            decoded.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+            decoded.put_pixel(x, y + 1, image::Rgba([255, 255, 255, 255]));
+        }
+    }
     Icon::from_rgba(decoded.into_raw(), w, h).map_err(|e| format!("Icon::from_rgba: {e}"))
 }
 
@@ -180,7 +207,7 @@ impl NativeTray {
     /// Initializes the OS system tray icon on the main UI thread.
     pub fn new(settings: &AppSettings) -> Result<Self, String> {
         let menu = build_menu(settings)?;
-        let icon = load_tray_icon()?;
+        let icon = load_tray_icon(false)?;
         let txt = tray_text(&settings.language);
 
         MenuEvent::set_event_handler(Some(|ev: MenuEvent| match ev.id.0.as_str() {
@@ -217,6 +244,16 @@ impl NativeTray {
             .map_err(|e| format!("TrayIconBuilder::build failed: {e}"))?;
 
         Ok(Self { tray })
+    }
+
+    pub fn set_capture_copy_feedback(&self, copied: bool) {
+        if let Err(err) = load_tray_icon(copied).and_then(|icon| {
+            self.tray
+                .set_icon(Some(icon))
+                .map_err(|err| err.to_string())
+        }) {
+            warn!(error = %err, "failed to update the tray copy indicator");
+        }
     }
 
     pub fn refresh(&self, settings: &AppSettings) {

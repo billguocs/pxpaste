@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::OnceLock;
 
+use chrono::{Local, NaiveDate, TimeDelta};
 use iced::widget::{
     button, checkbox, column, container, image as iced_image, mouse_area, rich_text, row,
     scrollable, slider, span, text, text_input, Space,
@@ -13,6 +14,7 @@ use pxpaste_core::document::WindowCandidate;
 use pxpaste_core::geometry::RegionHistoryEntry;
 use pxpaste_core::pin::{HistoryEntry, PinContent, PinGroup, PinItem};
 use pxpaste_core::settings::{AppSettings, ExportFormat};
+use pxpaste_core::storage::HistoryCleanupPlan;
 use pxpaste_core::sync::SyncMergeResult;
 use pxpaste_media::barcode::{BarcodeFormatInfo, DecodedBarcode};
 use pxpaste_media::exporters::{
@@ -28,6 +30,69 @@ use crate::theme_ui::{is_light_mode, palette};
 const HISTORY_PAGE_SIZE: usize = 12;
 pub const DEVELOPER_PROFILE_URL: &str = "https://github.com/billguocs";
 const DEVELOPER_NAME: &str = "billguocs";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HistoryDate {
+    #[default]
+    All,
+    Today,
+    Yesterday,
+    LastSevenDays,
+    LastThirtyDays,
+}
+
+impl HistoryDate {
+    fn includes(self, date: NaiveDate, today: NaiveDate) -> bool {
+        let age = today.signed_duration_since(date);
+        match self {
+            Self::All => true,
+            Self::Today => age == TimeDelta::zero(),
+            Self::Yesterday => age == TimeDelta::days(1),
+            Self::LastSevenDays => (TimeDelta::zero()..TimeDelta::days(7)).contains(&age),
+            Self::LastThirtyDays => (TimeDelta::zero()..TimeDelta::days(30)).contains(&age),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HistoryKind {
+    #[default]
+    All,
+    Screenshot,
+    Longshot,
+}
+
+impl HistoryKind {
+    fn includes(self, action: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Screenshot => matches!(action, "copy" | "pin" | "save"),
+            Self::Longshot => action.starts_with("longshot_"),
+        }
+    }
+}
+
+fn matching_history(
+    history: &[HistoryEntry],
+    date: HistoryDate,
+    kind: HistoryKind,
+    today: NaiveDate,
+) -> Vec<usize> {
+    history
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            kind.includes(&entry.action)
+                && (date == HistoryDate::All
+                    || date.includes(entry.created_at.with_timezone(&Local).date_naive(), today))
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+pub fn history_scroll_id() -> iced::widget::Id {
+    iced::widget::Id::new("capture-history-results")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DashboardTab {
@@ -65,6 +130,9 @@ pub enum DashboardMessage {
     DeletePin(String),
     // History tab
     SelectHistoryPage(usize),
+    HistoryDateChanged(HistoryDate),
+    HistoryKindChanged(HistoryKind),
+    SelectHistoryEntry(String),
     PinFromDoc(String),
     CopyDoc(String),
     SaveDoc(String),
@@ -112,6 +180,11 @@ pub enum DashboardMessage {
     ApplySyncMerged,
     // Settings tab
     CaptureHistoryLimitChanged(String),
+    PreviewHistoryCleanup,
+    ConfirmHistoryCleanup,
+    CancelHistoryCleanup,
+    HistoryCleanupFinished(Result<(usize, std::path::PathBuf), String>),
+    UndoHistoryRemoval,
     ScCaptureChanged(String),
     ScCaptureCopyChanged(String),
     ScPinClipChanged(String),
@@ -147,6 +220,10 @@ pub struct DashboardState {
     pub pins: Vec<PinItem>,
     pub history: Vec<HistoryEntry>,
     pub history_page: usize,
+    history_date: HistoryDate,
+    history_kind: HistoryKind,
+    history_matches: Vec<usize>,
+    history_selection: Option<usize>,
     pub history_thumbs: HashMap<String, iced_image::Handle>,
     pub new_group_name: String,
     pub toast: Option<String>,
@@ -189,6 +266,8 @@ pub struct DashboardState {
 
     // Settings drafts
     pub capture_history_limit_input: String,
+    pub history_cleanup_preview: Option<HistoryCleanupPlan>,
+    pub history_cleanup_running: bool,
     pub gestures_ignore_text: String,
 }
 
@@ -213,6 +292,8 @@ impl DashboardState {
             .unwrap_or_default();
         let gestures_ignore_text = settings.global_mouse_gestures.ignored_apps.join(", ");
         let capture_history_limit_input = settings.capture_history_limit.to_string();
+        let history_matches = (0..history.len()).collect();
+        let history_selection = (!history.is_empty()).then_some(0);
         Self {
             active_tab: DashboardTab::Overview,
             diagnostics,
@@ -221,6 +302,10 @@ impl DashboardState {
             pins,
             history,
             history_page: 0,
+            history_date: HistoryDate::All,
+            history_kind: HistoryKind::All,
+            history_matches,
+            history_selection,
             history_thumbs: HashMap::new(),
             new_group_name: String::new(),
             toast: None,
@@ -257,19 +342,108 @@ impl DashboardState {
             sync_remote_json: String::new(),
             sync_merge: None,
             capture_history_limit_input,
+            history_cleanup_preview: None,
+            history_cleanup_running: false,
             gestures_ignore_text,
         }
     }
 
     pub fn history_page_count(&self) -> usize {
-        self.history.len().div_ceil(HISTORY_PAGE_SIZE).max(1)
+        self.history_matches
+            .len()
+            .div_ceil(HISTORY_PAGE_SIZE)
+            .max(1)
     }
 
-    pub fn history_page_entries(&self) -> &[HistoryEntry] {
-        self.history
+    pub fn history_page_entries(&self) -> impl Iterator<Item = &HistoryEntry> {
+        self.history_matches
             .chunks(HISTORY_PAGE_SIZE)
             .nth(self.history_page)
             .unwrap_or_default()
+            .iter()
+            .map(|&index| &self.history[index])
+    }
+
+    pub fn selected_history_entry(&self) -> Option<&HistoryEntry> {
+        let position = self.history_selection?;
+        let index = *self.history_matches.get(position)?;
+        self.history.get(index)
+    }
+
+    pub fn select_history_entry(&mut self, id: &str) {
+        if let Some(position) = self.find_history_position(id) {
+            self.history_selection = Some(position);
+            self.history_page = position / HISTORY_PAGE_SIZE;
+        }
+    }
+
+    pub fn select_history_page(&mut self, page: usize) {
+        self.history_page = page.min(self.history_page_count() - 1);
+        self.history_selection =
+            (!self.history_matches.is_empty()).then_some(self.history_page * HISTORY_PAGE_SIZE);
+    }
+
+    pub fn move_history_selection(&mut self, down: bool) {
+        let count = self.history_matches.len();
+        if count == 0 {
+            return;
+        }
+        let position = self.history_selection.map_or(0, |position| {
+            if down {
+                (position + 1).min(count - 1)
+            } else {
+                position.saturating_sub(1)
+            }
+        });
+        self.history_selection = Some(position);
+        self.history_page = position / HISTORY_PAGE_SIZE;
+    }
+
+    pub fn history_scroll_fraction(&self) -> f32 {
+        let n = self.history_page_entries().count();
+        if n < 2 {
+            return 0.0;
+        }
+        self.history_selection.map_or(0.0, |position| {
+            (position % HISTORY_PAGE_SIZE) as f32 / (n - 1) as f32
+        })
+    }
+
+    pub fn set_history_date(&mut self, date: HistoryDate) {
+        self.history_date = date;
+        self.reconcile_history(None, 0);
+    }
+
+    pub fn set_history_kind(&mut self, kind: HistoryKind) {
+        self.history_kind = kind;
+        self.reconcile_history(None, 0);
+    }
+
+    pub fn replace_history(&mut self, history: Vec<HistoryEntry>) {
+        let selected_id = self.selected_history_entry().map(|entry| entry.id.clone());
+        self.history = history;
+        self.reconcile_history(selected_id.as_deref(), self.history_page);
+    }
+
+    fn find_history_position(&self, id: &str) -> Option<usize> {
+        self.history_matches
+            .iter()
+            .position(|&index| self.history[index].id == id)
+    }
+
+    fn reconcile_history(&mut self, selected_id: Option<&str>, fallback_page: usize) {
+        self.history_matches = matching_history(
+            &self.history,
+            self.history_date,
+            self.history_kind,
+            Local::now().date_naive(),
+        );
+        if let Some(position) = selected_id.and_then(|id| self.find_history_position(id)) {
+            self.history_selection = Some(position);
+            self.history_page = position / HISTORY_PAGE_SIZE;
+        } else {
+            self.select_history_page(fallback_page);
+        }
     }
 }
 
@@ -939,14 +1113,20 @@ fn view_history(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 .style(txt_primary),
             text(tr(
                 lang,
-                "SQLite 索引与原子文件存储的不可变截图历史。",
-                "Immutable captures backed by SQLite index and atomic blob storage.",
+                "↑ / ↓ 选择，Enter 或 Ctrl/Cmd+C 复制",
+                "↑ / ↓ to select, Enter or Ctrl/Cmd+C to copy",
             ))
             .size(12.5)
             .style(txt_muted),
         ]
         .spacing(4),
         Space::new().width(Length::Fill),
+        dash_btn(
+            tr(lang, "撤销移除", "Undo Removal"),
+            false,
+            false,
+            DashboardMessage::UndoHistoryRemoval,
+        ),
         dash_btn(
             tr(lang, "刷新", "Refresh"),
             false,
@@ -956,12 +1136,60 @@ fn view_history(st: &DashboardState) -> Element<'_, DashboardMessage> {
     ]
     .align_y(Alignment::Center);
 
+    let mut dates = row![text(tr(lang, "日期", "Date")).size(12)]
+        .spacing(6)
+        .align_y(Alignment::Center);
+    for (value, zh, en) in [
+        (HistoryDate::All, "不限", "Any"),
+        (HistoryDate::Today, "今天", "Today"),
+        (HistoryDate::Yesterday, "昨天", "Yesterday"),
+        (HistoryDate::LastSevenDays, "近 7 天", "Last 7 days"),
+        (HistoryDate::LastThirtyDays, "近 30 天", "Last 30 days"),
+    ] {
+        dates = dates.push(dash_btn(
+            tr(lang, zh, en),
+            st.history_date == value,
+            false,
+            DashboardMessage::HistoryDateChanged(value),
+        ));
+    }
+    let mut kinds = row![text(tr(lang, "类型", "Type")).size(12)]
+        .spacing(6)
+        .align_y(Alignment::Center);
+    for (value, zh, en) in [
+        (HistoryKind::All, "不限", "Any"),
+        (HistoryKind::Screenshot, "普通截图", "Screenshot"),
+        (HistoryKind::Longshot, "长截图", "Scrolling capture"),
+    ] {
+        kinds = kinds.push(dash_btn(
+            tr(lang, zh, en),
+            st.history_kind == value,
+            false,
+            DashboardMessage::HistoryKindChanged(value),
+        ));
+    }
+    let selected = st.selected_history_entry().map(|h| h.id.as_str());
+    let filter_summary = format!(
+        "{} · {} / {}",
+        tr(lang, "符合条件", "Matches"),
+        st.history_matches.len(),
+        st.history.len()
+    );
+
     let mut list = column![].spacing(10);
-    if st.history.is_empty() {
+    if st.history_matches.is_empty() {
         list = list.push(card(
-            text(tr(lang, "暂无截图记录。", "No captures recorded yet."))
-                .size(13)
-                .style(txt_muted),
+            text(if st.history.is_empty() {
+                tr(lang, "暂无截图记录。", "No captures recorded yet.")
+            } else {
+                tr(
+                    lang,
+                    "没有符合条件的截图。",
+                    "No captures match these filters.",
+                )
+            })
+            .size(13)
+            .style(txt_muted),
         ));
     } else {
         for h in st.history_page_entries() {
@@ -981,51 +1209,101 @@ fn view_history(st: &DashboardState) -> Element<'_, DashboardMessage> {
                         .into()
                 };
 
-            list = list.push(card(
+            let is_selected = selected == Some(h.id.as_str());
+            let action = match h.action.as_str() {
+                "copy" => tr(lang, "复制", "Copied"),
+                "pin" => tr(lang, "贴图", "Pinned"),
+                "save" => tr(lang, "保存", "Saved"),
+                "longshot_copy" => tr(lang, "长截图 · 复制", "Scrolling capture · Copied"),
+                "longshot_pin" => tr(lang, "长截图 · 贴图", "Scrolling capture · Pinned"),
+                "longshot_save" => tr(lang, "长截图 · 保存", "Scrolling capture · Saved"),
+                "longshot_pdf" => tr(lang, "长截图 · PDF", "Scrolling capture · PDF"),
+                _ => h.action.as_str(),
+            };
+            let captured_at = h
+                .created_at
+                .with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string();
+            let selector = button(
                 row![
                     thumb,
                     column![
-                        text(format!("{}×{} px · {}", h.width, h.height, h.action))
+                        text(format!("{}×{} px · {}", h.width, h.height, action))
                             .size(13.5)
                             .style(txt_primary),
-                        text(h.created_at.format("%Y-%m-%d %H:%M:%S UTC").to_string())
-                            .size(11.5)
-                            .style(txt_muted),
+                        text(captured_at).size(11.5).style(txt_muted),
                     ]
                     .spacing(4),
-                    Space::new().width(Length::Fill),
-                    dash_btn(
-                        tr(lang, "贴图", "Pin"),
-                        true,
-                        false,
-                        DashboardMessage::PinFromDoc(h.document_id.clone()),
-                    ),
-                    dash_btn(
-                        tr(lang, "复制", "Copy"),
-                        false,
-                        false,
-                        DashboardMessage::CopyDoc(h.document_id.clone()),
-                    ),
-                    dash_btn(
-                        tr(lang, "保存", "Save"),
-                        false,
-                        false,
-                        DashboardMessage::SaveDoc(h.document_id.clone()),
-                    ),
-                    dash_btn(
-                        "✕",
-                        false,
-                        true,
-                        DashboardMessage::DeleteHistory(h.id.clone()),
-                    ),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
-            ));
+            )
+            .padding(0)
+            .width(Length::Fill)
+            .on_press(DashboardMessage::SelectHistoryEntry(h.id.clone()))
+            .style(|_, _| button::Style::default());
+            list = list.push(
+                container(
+                    row![
+                        selector,
+                        dash_btn(
+                            tr(lang, "贴图", "Pin"),
+                            true,
+                            false,
+                            DashboardMessage::PinFromDoc(h.document_id.clone()),
+                        ),
+                        dash_btn(
+                            tr(lang, "复制", "Copy"),
+                            false,
+                            false,
+                            DashboardMessage::CopyDoc(h.document_id.clone()),
+                        ),
+                        dash_btn(
+                            tr(lang, "保存", "Save"),
+                            false,
+                            false,
+                            DashboardMessage::SaveDoc(h.document_id.clone()),
+                        ),
+                        dash_btn(
+                            "✕",
+                            false,
+                            true,
+                            DashboardMessage::DeleteHistory(h.id.clone()),
+                        ),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding(10)
+                .style(move |theme: &Theme| {
+                    let p = palette(matches!(theme, Theme::Light));
+                    container::Style {
+                        background: Some(Background::Color(if is_selected {
+                            p.surface_alt
+                        } else {
+                            p.card_bg
+                        })),
+                        border: Border {
+                            color: if is_selected { p.accent } else { p.border },
+                            width: if is_selected { 2.0 } else { 1.0 },
+                            radius: 10.0.into(),
+                        },
+                        ..Default::default()
+                    }
+                }),
+            );
         }
     }
 
-    let mut content = column![header].spacing(14);
+    let mut content = column![
+        header,
+        dates,
+        kinds,
+        text(filter_summary).size(12).style(txt_muted),
+    ]
+    .spacing(10);
     let page_count = st.history_page_count();
     if page_count > 1 {
         let page = st.history_page;
@@ -1065,7 +1343,17 @@ fn view_history(st: &DashboardState) -> Element<'_, DashboardMessage> {
         }
         content = content.push(navigation);
     }
-    content.push(list).into()
+    if st.history_matches.is_empty() {
+        return content.push(list).into();
+    }
+    content
+        .push(
+            scrollable(list)
+                .id(history_scroll_id())
+                .width(Length::Fill)
+                .height(Length::Fixed(410.0)),
+        )
+        .into()
 }
 
 fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
@@ -1938,41 +2226,91 @@ fn view_settings(st: &DashboardState) -> Element<'_, DashboardMessage> {
         .spacing(4);
 
     let is_light = is_light_mode(&st.settings.theme_mode);
-    let history_card = card(
-        column![
-            text(tr(lang, "截图历史", "Capture History"))
-                .size(14)
-                .style(txt_primary),
-            labeled_input(
-                tr(lang, "最多保留条数", "Maximum Entries"),
-                &st.capture_history_limit_input,
-                DashboardMessage::CaptureHistoryLimitChanged,
-            ),
-            text(
-                if st
-                    .capture_history_limit_input
-                    .trim()
-                    .parse::<NonZeroU32>()
-                    .is_ok()
-                {
-                    tr(
-                        lang,
-                        "保存设置后，超出上限的最旧记录会被移除。",
-                        "Saving settings removes the oldest entries above the limit.",
-                    )
-                } else {
-                    tr(
-                        lang,
-                        "请输入大于 0 的整数。",
-                        "Enter a whole number greater than 0.",
-                    )
-                }
+    let parsed_limit = st.capture_history_limit_input.trim().parse::<NonZeroU32>();
+    let mut history_controls = column![
+        text(tr(lang, "截图历史", "Capture History"))
+            .size(14)
+            .style(txt_primary),
+        labeled_input(
+            tr(lang, "清理时保留最近条数", "Keep Newest Entries When Cleaning Up"),
+            &st.capture_history_limit_input,
+            DashboardMessage::CaptureHistoryLimitChanged,
+        ),
+        text(tr(
+            lang,
+            "启动、截图和保存设置都不会删除历史。只有确认清理后，才会先备份再移除旧记录。",
+            "Starting, capturing, and saving settings keep your history. Old entries are backed up and removed only after you confirm cleanup.",
+        ))
+        .size(12)
+        .style(txt_muted),
+    ]
+    .spacing(8);
+    if st.history_cleanup_running {
+        history_controls = history_controls.push(text(tr(
+            lang,
+            "正在备份并清理…",
+            "Backing up and cleaning up…",
+        )));
+    } else if let Some(plan) = &st.history_cleanup_preview {
+        let detail = if is_en(lang) {
+            format!(
+                "Keep the newest {} entries; remove {} from history. All pins stay, including {} linked to these entries. The latest removal can be undone.",
+                plan.keep, plan.removed_count(), plan.pinned_images
             )
-            .size(12)
-            .style(txt_muted),
-        ]
-        .spacing(8),
-    );
+        } else {
+            format!(
+                "保留最近 {} 条，移除 {} 条历史记录。所有置顶均保留，其中 {} 张与这些记录关联。可撤销最近一次移除。",
+                plan.keep, plan.removed_count(), plan.pinned_images
+            )
+        };
+        history_controls = history_controls
+            .push(text(detail).size(12).style(txt_secondary))
+            .push(
+                row![
+                    dash_btn(
+                        tr(lang, "备份并清理", "Back Up and Clean Up"),
+                        false,
+                        true,
+                        DashboardMessage::ConfirmHistoryCleanup
+                    ),
+                    dash_btn(
+                        tr(lang, "取消", "Cancel"),
+                        false,
+                        false,
+                        DashboardMessage::CancelHistoryCleanup
+                    ),
+                ]
+                .spacing(8),
+            );
+    } else {
+        let mut actions = row![].spacing(8);
+        if parsed_limit.is_ok() {
+            actions = actions.push(dash_btn(
+                tr(lang, "预览清理", "Preview Cleanup"),
+                false,
+                false,
+                DashboardMessage::PreviewHistoryCleanup,
+            ));
+        } else {
+            history_controls = history_controls.push(
+                text(tr(
+                    lang,
+                    "请输入大于 0 的整数。",
+                    "Enter a whole number greater than 0.",
+                ))
+                .size(12)
+                .style(txt_muted),
+            );
+        }
+        actions = actions.push(dash_btn(
+            tr(lang, "撤销最近移除", "Undo Last Removal"),
+            false,
+            false,
+            DashboardMessage::UndoHistoryRemoval,
+        ));
+        history_controls = history_controls.push(actions);
+    }
+    let history_card = card(history_controls);
     let lang_card = card(
         column![
             text(tr(lang, "界面语言与外观主题", "Language & Appearance"))
@@ -2514,4 +2852,55 @@ fn dash_btn<'a>(
             }
         })
         .into()
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn calendar_presets_use_inclusive_local_day_boundaries() {
+        let today = NaiveDate::from_ymd_opt(2026, 1, 20).unwrap();
+        assert!(HistoryDate::Today.includes(today, today));
+        assert!(!HistoryDate::Yesterday.includes(today, today));
+        assert!(HistoryDate::Yesterday.includes(today.pred_opt().unwrap(), today));
+        assert!(HistoryDate::LastSevenDays.includes(today - TimeDelta::days(6), today));
+        assert!(!HistoryDate::LastSevenDays.includes(today - TimeDelta::days(7), today));
+        assert!(HistoryDate::LastThirtyDays.includes(today - TimeDelta::days(29), today));
+        assert!(!HistoryDate::LastThirtyDays.includes(today - TimeDelta::days(30), today));
+        assert!(!HistoryDate::LastSevenDays.includes(today.succ_opt().unwrap(), today));
+    }
+
+    #[test]
+    fn combined_filters_find_matches_beyond_the_first_unfiltered_page() {
+        let created_at = Utc.with_ymd_and_hms(2026, 1, 10, 12, 0, 0).unwrap();
+        let today = created_at.with_timezone(&Local).date_naive();
+        let history = (0..HISTORY_PAGE_SIZE + 3)
+            .map(|i| HistoryEntry {
+                id: i.to_string(),
+                document_id: i.to_string(),
+                width: 100,
+                height: 100,
+                scale_factor: 1.0,
+                action: if i == HISTORY_PAGE_SIZE + 1 {
+                    "longshot_pdf".to_owned()
+                } else {
+                    "copy".to_owned()
+                },
+                created_at,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            matching_history(&history, HistoryDate::Today, HistoryKind::Longshot, today),
+            vec![HISTORY_PAGE_SIZE + 1]
+        );
+        assert!(matching_history(
+            &history,
+            HistoryDate::Yesterday,
+            HistoryKind::Longshot,
+            today
+        )
+        .is_empty());
+    }
 }

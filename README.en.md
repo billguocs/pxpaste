@@ -16,6 +16,10 @@ Choose the package for your operating system and processor. [Download the latest
 
 Once PxPaste is running, left-click the tray icon to open the dashboard or right-click to see the action menu and shortcuts. You can change shortcuts in Settings.
 
+## Capture History and Backups
+
+Upgrading or saving settings does not automatically remove capture history. In Settings → Capture History, enter how many entries to keep, preview the changes, then choose Back Up and Clean Up. Pins are not affected. Undo Last Removal restores the latest cleanup or individual removal, even after restarting. The `history-backups` folder in the app data directory contains the database and image files. Recovery data is kept locally, so cleanup does not immediately free disk space.
+
 ## Workspace Architecture
 
 - **`crates/core`** handles mixed-DPI multi-monitor coordinate mapping, including negative coordinates and polygon or multi-rectangle transparency masks. It provides immutable `ImageDocument` objects, source-coordinate annotations with 200-step undo and redo, a Rust software compositor, pin groups and recovery, SQLite and atomic blob storage, cancellable AI tasks, and allowlisted three-way config sync.
