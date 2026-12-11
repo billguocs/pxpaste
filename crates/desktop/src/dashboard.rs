@@ -1602,7 +1602,7 @@ fn view_recently_deleted(st: &DashboardState) -> Element<'_, DashboardMessage> {
     ]
     .spacing(10)
     .align_y(Alignment::Center);
-    let mut content = column![header].spacing(10);
+    let content = column![header].spacing(10);
     if let Some(error) = st.recently_deleted_error.as_ref() {
         return content
             .push(card(
