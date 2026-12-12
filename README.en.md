@@ -14,11 +14,11 @@ Choose the package for your operating system and processor. [Download the latest
 | macOS Apple Silicon | DMG with `aarch64-apple-darwin` in the filename |
 | macOS Intel | DMG with `x86_64-apple-darwin` in the filename |
 
-Once PxPaste is running, left-click the tray icon to open the dashboard or right-click to see the action menu and shortcuts. You can change shortcuts in Settings.
+Once PxPaste is running, left-click the tray icon to open the dashboard or right-click to see the action menu and shortcuts. You can change shortcuts in Settings. The First-Use Guide walks through capturing and pasting an image, and you can reopen it from Overview.
 
 ## Capture History and Backups
 
-Upgrading or saving settings does not automatically remove capture history. In Settings → Capture History, enter how many entries to keep, preview the changes, then choose Back Up and Clean Up. Pins are not affected. Undo Last Removal restores the latest cleanup or individual removal, even after restarting. The `history-backups` folder in the app data directory contains the database and image files. Recovery data is kept locally, so cleanup does not immediately free disk space.
+Upgrading or saving settings does not automatically remove capture history. In Settings → Capture History, enter how many entries to keep, preview the changes, then choose Back Up and Clean Up. Pins are not affected. Undo Last Removal restores the latest cleanup or individual removal, even after restarting. Use History → Recently Deleted to preview and restore individual captures. The `history-backups` folder in the app data directory contains the database and image files. Recovery data is kept locally, so cleanup does not immediately free disk space.
 
 ## Workspace Architecture
 

@@ -665,20 +665,69 @@ impl Storage {
         Ok(restored)
     }
 
-    pub fn list_history(&self, limit: usize) -> CoreResult<Vec<HistoryEntry>> {
-        let mut stmt = self
+    /// Newest removal first; existing trash records need no schema migration.
+    pub fn list_recently_deleted(&self) -> CoreResult<Vec<HistoryEntry>> {
+        self.query_history(
+            "SELECT id, document_id, width, height, scale_factor, action, created_at
+             FROM history_trash ORDER BY rowid DESC",
+            [],
+        )
+    }
+
+    /// Restore just this capture without consuming the rest of its removal batch.
+    pub fn restore_deleted_history_entry(&mut self, entry_id: &str) -> CoreResult<usize> {
+        let document_id: Option<String> = self
             .conn
-            .prepare(
-                r#"
-                SELECT id, document_id, width, height, scale_factor, action, created_at
-                FROM history_entries
-                ORDER BY created_at DESC, rowid DESC
-                LIMIT ?1
-                "#,
+            .query_row(
+                "SELECT document_id FROM history_trash WHERE id = ?1",
+                [entry_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let Some(document_id) = document_id else {
+            return Ok(0);
+        };
+        // Keep the trash record if its backing image was lost or is unreadable.
+        self.load_document(&document_id)?;
+
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let restored = tx
+            .execute(
+                "INSERT INTO history_entries (id, document_id, width, height, scale_factor, action, created_at)
+                 SELECT id, document_id, width, height, scale_factor, action, created_at
+                 FROM history_trash WHERE id = ?1",
+                [entry_id],
             )
             .map_err(|e| CoreError::Storage(e.to_string()))?;
+        tx.execute("DELETE FROM history_trash WHERE id = ?1", [entry_id])
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(restored)
+    }
+
+    pub fn list_history(&self, limit: usize) -> CoreResult<Vec<HistoryEntry>> {
+        self.query_history(
+            "SELECT id, document_id, width, height, scale_factor, action, created_at
+             FROM history_entries ORDER BY created_at DESC, rowid DESC LIMIT ?1",
+            [limit as i64],
+        )
+    }
+
+    fn query_history(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> CoreResult<Vec<HistoryEntry>> {
+        let mut stmt = self
+            .conn
+            .prepare(sql)
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
         let rows = stmt
-            .query_map(params![limit as i64], |r| {
+            .query_map(params, |r| {
                 let created_str: String = r.get(6)?;
                 let created_at = DateTime::parse_from_rfc3339(&created_str)
                     .map(|dt| dt.with_timezone(&Utc))
@@ -978,6 +1027,78 @@ mod tests {
         assert_eq!(storage.undo_history_removal().unwrap(), 499);
         assert_eq!(storage.undo_history_removal().unwrap(), 0);
         assert_eq!(storage.list_history(1_000).unwrap().len(), 502);
+        drop(storage);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recently_deleted_restores_one_capture_without_consuming_other_removals() {
+        let dir = temp_data_dir("recently-deleted");
+        let mut storage = Storage::open(&dir).unwrap();
+        let captured_at = Utc::now();
+        let mut docs = Vec::new();
+        for index in 0..4 {
+            let source = RgbaImage::new_filled(16, 12, [index as u8, 120, 220, 255]);
+            let doc =
+                ImageDocument::new(source, LogicalRect::new(0.0, 0.0, 16.0, 12.0), 1.0, vec![]);
+            storage.save_document(&doc).unwrap();
+            storage
+                .add_history_entry(&HistoryEntry {
+                    id: index.to_string(),
+                    document_id: doc.id.clone(),
+                    width: 16,
+                    height: 12,
+                    scale_factor: 1.0,
+                    action: "copy".into(),
+                    created_at: captured_at + chrono::TimeDelta::seconds(index),
+                })
+                .unwrap();
+            docs.push(doc);
+        }
+
+        let plan = storage
+            .plan_history_cleanup(NonZeroU32::new(2).unwrap())
+            .unwrap();
+        storage.backup_and_cleanup_history(&plan).unwrap();
+        storage.delete_history_entry("3").unwrap();
+        drop(storage);
+
+        let mut storage = Storage::open(&dir).unwrap();
+        assert_eq!(storage.gc_orphan_blobs().unwrap(), 0);
+        let trash_ids = |store: &Storage| {
+            store
+                .list_recently_deleted()
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(trash_ids(&storage), ["3", "1", "0"]);
+
+        assert_eq!(storage.restore_deleted_history_entry("1").unwrap(), 1);
+        assert_eq!(storage.restore_deleted_history_entry("1").unwrap(), 0);
+        assert_eq!(trash_ids(&storage), ["3", "0"]);
+        let restored = storage
+            .list_history(10)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.id == "1")
+            .unwrap();
+        assert_eq!(
+            restored.created_at,
+            captured_at + chrono::TimeDelta::seconds(1)
+        );
+        assert_eq!(restored.document_id, docs[1].id);
+        assert_eq!(
+            storage.load_document(&restored.document_id).unwrap().source,
+            docs[1].source,
+        );
+
+        assert_eq!(storage.undo_history_removal().unwrap(), 1);
+        assert_eq!(trash_ids(&storage), ["0"]);
+        assert_eq!(storage.undo_history_removal().unwrap(), 1);
+        assert!(trash_ids(&storage).is_empty());
+        assert_eq!(storage.list_history(10).unwrap().len(), 4);
         drop(storage);
         let _ = fs::remove_dir_all(dir);
     }

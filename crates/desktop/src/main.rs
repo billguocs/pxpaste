@@ -5,6 +5,7 @@ mod dock;
 mod hotkeys;
 mod i18n;
 mod longshot;
+mod onboarding;
 mod overlay;
 mod overlay_draw;
 mod pins;
@@ -63,9 +64,12 @@ use crate::dashboard::{
     DEVELOPER_PROFILE_URL,
 };
 use crate::dock::{view_dock, DockMessage};
-use crate::hotkeys::{HotkeyAction, NativeHotkeys};
+use crate::hotkeys::{
+    validate_shortcut_edit, CaptureShortcutStatus, HotkeyAction, NativeHotkeys, ShortcutEditError,
+};
 use crate::i18n::tr;
 use crate::longshot::{view_longshot, LongshotMessage, LongshotViewState};
+use crate::onboarding::FirstUseGuide;
 use crate::overlay::{
     begin_draft_annotation, inline_input_id, update_draft_annotation, view_overlay, DragMode,
     InlinePrompt, OverlayMessage, OverlayTool, OverlayViewState,
@@ -238,6 +242,7 @@ struct DesktopApp {
     state: Arc<AppState>,
     tray: Option<NativeTray>,
     hotkeys: Option<NativeHotkeys>,
+    first_use_guide: FirstUseGuide,
     windows: HashMap<window::Id, WindowKind>,
     overlay_window_id: Option<window::Id>,
     dock_window_id: Option<window::Id>,
@@ -255,6 +260,7 @@ struct DesktopApp {
 
 impl DesktopApp {
     fn boot(opts: StartupOptions) -> (Self, Task<Message>) {
+        let first_use_guide = FirstUseGuide::load(&opts.data_dir);
         let app_state = match AppState::initialize_with_dir(opts.data_dir.clone()) {
             Ok(s) => Arc::new(s),
             Err(err) => {
@@ -262,6 +268,10 @@ impl DesktopApp {
                 panic!("failed to initialize PxPaste AppState: {err}");
             }
         };
+
+        if let Err(error) = first_use_guide.remember_pending() {
+            warn!(%error, "failed to persist pending first-use guide");
+        }
 
         let settings = app_state.settings.read().clone();
         let tray = match NativeTray::new(&settings) {
@@ -290,6 +300,7 @@ impl DesktopApp {
             state: app_state,
             tray,
             hotkeys,
+            first_use_guide,
             windows: HashMap::new(),
             overlay_window_id: None,
             dock_window_id: None,
@@ -320,7 +331,7 @@ impl DesktopApp {
             }));
         } else if opts.auto_pin_clipboard {
             boot_tasks.push(Task::done(Message::PinFromClipboard));
-        } else if opts.auto_dashboard {
+        } else if opts.auto_dashboard || app.first_use_guide.pending {
             boot_tasks.push(Task::done(Message::OpenDashboard));
         }
 
@@ -376,7 +387,7 @@ impl DesktopApp {
 
         // Observe only unhandled key events; keep the subscription off when idle.
         let history_active = self.dashboard_window_id.is_some_and(|id| {
-            matches!(self.windows.get(&id), Some(WindowKind::Dashboard(d)) if d.active_tab == DashboardTab::History)
+            matches!(self.windows.get(&id), Some(WindowKind::Dashboard(d)) if d.active_tab == DashboardTab::History && !d.showing_recently_deleted)
         });
         if self.overlay_window_id.is_some()
             || self.longshot_window_id.is_some()
@@ -652,7 +663,7 @@ impl DesktopApp {
             return;
         };
         let mut thumbs = HashMap::new();
-        for h in dashboard.history_page_entries() {
+        for h in dashboard.visible_history_entries() {
             if let Ok(doc) = self.state.load_document_uncached(&h.document_id) {
                 let comp = composite_document(&doc);
                 let small = downscale_rgba_fit(&comp, 320, 180);
@@ -665,6 +676,24 @@ impl DesktopApp {
         if let Some(WindowKind::Dashboard(dashboard)) = self.windows.get_mut(&win_id) {
             dashboard.history_thumbs = thumbs;
         }
+    }
+
+    fn refresh_recently_deleted(&mut self, win_id: window::Id) {
+        let result = self.state.storage.lock().list_recently_deleted();
+        if let Some(WindowKind::Dashboard(dashboard)) = self.windows.get_mut(&win_id) {
+            match result {
+                Ok(entries) => {
+                    dashboard.recently_deleted = entries;
+                    dashboard.recently_deleted_error = None;
+                }
+                Err(error) => {
+                    dashboard.recently_deleted.clear();
+                    dashboard.recently_deleted_error = Some(error.to_string());
+                }
+            }
+            dashboard.select_recently_deleted_page(dashboard.recently_deleted_page);
+        }
+        self.refresh_history_thumbs(win_id);
     }
 
     fn prune_unused_memory(&self) {
@@ -693,6 +722,13 @@ impl DesktopApp {
         }
     }
 
+    fn capture_shortcut_status(&self) -> CaptureShortcutStatus {
+        self.hotkeys.as_ref().map_or(
+            CaptureShortcutStatus::Unavailable,
+            NativeHotkeys::capture_status,
+        )
+    }
+
     fn build_dashboard_state(&self) -> DashboardState {
         let diag = ops::get_diagnostics(&self.state);
         let settings = self.state.settings.read().clone();
@@ -716,7 +752,7 @@ impl DesktopApp {
         let recoverable_recs = ops::list_recoverable_recordings(&self.state);
         let recording_active = self.state.active_recording.lock().is_some();
 
-        DashboardState::new(
+        let mut dashboard = DashboardState::new(
             diag,
             settings,
             groups,
@@ -728,7 +764,10 @@ impl DesktopApp {
             reg_hist,
             recoverable_recs,
             recording_active,
-        )
+        );
+        dashboard.show_first_use_guide = self.first_use_guide.pending;
+        dashboard.capture_shortcut_status = self.capture_shortcut_status();
+        dashboard
     }
 
     fn refresh_open_dashboard(&mut self) {
@@ -742,6 +781,8 @@ impl DesktopApp {
         let fresh = self.build_dashboard_state();
         if let Some(WindowKind::Dashboard(existing)) = self.windows.get_mut(&dash_id) {
             existing.diagnostics = fresh.diagnostics;
+            existing.capture_shortcut_status = fresh.capture_shortcut_status;
+            existing.active_capture_shortcut = fresh.active_capture_shortcut;
             existing.settings = fresh.settings;
             existing.groups = fresh.groups;
             existing.pins = fresh.pins;
@@ -764,7 +805,12 @@ impl DesktopApp {
             }
         }
         if on_history {
-            self.refresh_history_thumbs(dash_id);
+            if matches!(self.windows.get(&dash_id), Some(WindowKind::Dashboard(d)) if d.showing_recently_deleted)
+            {
+                self.refresh_recently_deleted(dash_id);
+            } else {
+                self.refresh_history_thumbs(dash_id);
+            }
         }
     }
 
@@ -1812,6 +1858,11 @@ impl DesktopApp {
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
                     d.active_tab = tab;
                     d.toast = None;
+                    if d.showing_recently_deleted {
+                        d.showing_recently_deleted = false;
+                        d.recently_deleted.clear();
+                        d.history_thumbs.clear();
+                    }
                     if tab == DashboardTab::History {
                         load_thumbs = d.history_thumbs.is_empty();
                     } else {
@@ -1825,6 +1876,52 @@ impl DesktopApp {
                     self.refresh_history_thumbs(win_id);
                 }
                 self.prune_unused_memory();
+                Task::none()
+            }
+            DashboardMessage::ShowRecentlyDeleted(show) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.showing_recently_deleted = show;
+                    d.recently_deleted_page = 0;
+                    d.recently_deleted.clear();
+                    d.toast = None;
+                }
+                if show {
+                    self.refresh_recently_deleted(win_id);
+                } else {
+                    self.refresh_history_thumbs(win_id);
+                }
+                scroll_history_to(0.0)
+            }
+            DashboardMessage::SelectRecentlyDeletedPage(page) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.select_recently_deleted_page(page);
+                }
+                self.refresh_history_thumbs(win_id);
+                scroll_history_to(0.0)
+            }
+            DashboardMessage::RestoreDeletedHistoryEntry(id) => {
+                let result = self.state.storage.lock().restore_deleted_history_entry(&id);
+                let lang = self.state.settings.read().language.clone();
+                let notice = match result {
+                    Ok(0) => {
+                        self.refresh_open_dashboard();
+                        tr(
+                            &lang,
+                            "该截图已不在最近删除中。",
+                            "Capture is no longer in Recently Deleted.",
+                        )
+                        .into()
+                    }
+                    Ok(_) => {
+                        self.refresh_open_dashboard();
+                        tr(&lang, "截图已恢复到历史。", "Capture restored to history.").into()
+                    }
+                    Err(error) => format!(
+                        "{} · {error}",
+                        tr(&lang, "无法恢复截图", "Could not restore capture"),
+                    ),
+                };
+                set_toast(self, notice);
                 Task::none()
             }
             DashboardMessage::SelectHistoryPage(page) => {
@@ -1890,6 +1987,37 @@ impl DesktopApp {
                 capture_and_copy: false,
                 delay_seconds: 0,
             }),
+            DashboardMessage::ShowFirstUseGuide => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    if !d.show_first_use_guide {
+                        d.first_use_capture_copied = false;
+                    }
+                    d.show_first_use_guide = true;
+                    d.active_tab = DashboardTab::Overview;
+                }
+                Task::none()
+            }
+            DashboardMessage::DismissFirstUseGuide => {
+                match self.first_use_guide.dismiss() {
+                    Ok(()) => {
+                        if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                            d.show_first_use_guide = false;
+                            d.first_use_capture_copied = false;
+                        }
+                    }
+                    Err(error) => {
+                        let lang = self.state.settings.read().language.clone();
+                        set_toast(
+                            self,
+                            format!(
+                                "{}: {error}",
+                                tr(&lang, "未能保存引导状态", "Could not save guide status")
+                            ),
+                        );
+                    }
+                }
+                Task::none()
+            }
             DashboardMessage::CaptureAndCopy => self.update(Message::StartCapture {
                 capture_and_copy: true,
                 delay_seconds: 0,
@@ -2864,8 +2992,33 @@ impl DesktopApp {
                     }
                     _ => return Task::none(),
                 };
-                let history_limit_changed = updated.capture_history_limit
-                    != self.state.settings.read().capture_history_limit;
+                let (history_limit_changed, shortcuts_changed) = {
+                    let current = self.state.settings.read();
+                    (
+                        updated.capture_history_limit != current.capture_history_limit,
+                        updated.shortcuts != current.shortcuts,
+                    )
+                };
+                if shortcuts_changed {
+                    if let Err(error) = validate_shortcut_edit(&updated.shortcuts) {
+                        let (message, shortcut) = match error {
+                            ShortcutEditError::Invalid(shortcut) => (
+                                tr(&updated.language, "快捷键格式无效", "Invalid shortcut"),
+                                shortcut,
+                            ),
+                            ShortcutEditError::Duplicate(shortcut) => (
+                                tr(
+                                    &updated.language,
+                                    "PxPaste 内已有操作使用同一快捷键",
+                                    "Another PxPaste action already uses this shortcut",
+                                ),
+                                shortcut,
+                            ),
+                        };
+                        set_toast(self, format!("{message}: {shortcut}"));
+                        return Task::none();
+                    }
+                }
                 match ops::save_settings(&self.state, updated) {
                     Ok(saved) => {
                         if let Some(ref mut hk) = self.hotkeys {
@@ -2878,13 +3031,23 @@ impl DesktopApp {
                             self.refresh_open_dashboard();
                             self.prune_unused_memory();
                         }
+                        let capture_status = self.capture_shortcut_status();
                         if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
                             d.capture_history_limit_input = saved.capture_history_limit.to_string();
+                            d.capture_shortcut_status = capture_status;
+                            d.active_capture_shortcut
+                                .clone_from(&saved.shortcuts.capture);
                         }
-                        set_toast(
-                            self,
-                            tr(&saved.language, "设置已保存并生效", "Settings saved").into(),
-                        );
+                        let message = if capture_status == CaptureShortcutStatus::Rejected {
+                            tr(
+                                &saved.language,
+                                "设置已保存，但系统未接受区域截图快捷键。请换一组再试。",
+                                "Settings saved, but the system rejected the capture shortcut. Try another combination.",
+                            )
+                        } else {
+                            tr(&saved.language, "设置已保存", "Settings saved")
+                        };
+                        set_toast(self, message.into());
                     }
                     Err(e) => set_toast(self, e),
                 }
@@ -3201,6 +3364,14 @@ impl DesktopApp {
                     Ok(outcome) => {
                         self.refresh_open_dashboard();
                         if action == CommitAction::Copy {
+                            if let Some(WindowKind::Dashboard(d)) = self
+                                .dashboard_window_id
+                                .and_then(|id| self.windows.get_mut(&id))
+                            {
+                                if d.show_first_use_guide {
+                                    d.first_use_capture_copied = true;
+                                }
+                            }
                             if let Some(tray) = &self.tray {
                                 tray.set_capture_copy_feedback(true);
                                 self.capture_copy_feedback_at = Some(Instant::now());
@@ -4073,7 +4244,7 @@ impl DesktopApp {
                     return self.handle_overlay_key(key, modifiers);
                 }
                 if self.dashboard_window_id == Some(win_id)
-                    && matches!(self.windows.get(&win_id), Some(WindowKind::Dashboard(d)) if d.active_tab == DashboardTab::History)
+                    && matches!(self.windows.get(&win_id), Some(WindowKind::Dashboard(d)) if d.active_tab == DashboardTab::History && !d.showing_recently_deleted)
                 {
                     return self.handle_history_key(win_id, key, modifiers, repeat);
                 }
