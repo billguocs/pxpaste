@@ -720,7 +720,11 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
     if state.menu_open {
         let is_img = matches!(state.pin.content, PinContent::Image { .. });
         let mut items = column![menu_btn(
-            tr(lang, "复制 (Ctrl+C)", "Copy (Ctrl+C)"),
+            if cfg!(target_os = "macos") {
+                tr(lang, "复制 (⌘C)", "Copy (⌘C)")
+            } else {
+                tr(lang, "复制 (Ctrl+C)", "Copy (Ctrl+C)")
+            },
             false,
             pal,
             PinMessage::CopyPin
@@ -730,7 +734,11 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
         if is_img {
             items = items
                 .push(menu_btn(
-                    tr(lang, "另存为... (Ctrl+S)", "Save As... (Ctrl+S)"),
+                    if cfg!(target_os = "macos") {
+                        tr(lang, "另存为… (⌘S)", "Save As… (⌘S)")
+                    } else {
+                        tr(lang, "另存为... (Ctrl+S)", "Save As... (Ctrl+S)")
+                    },
                     false,
                     pal,
                     PinMessage::SaveAs,

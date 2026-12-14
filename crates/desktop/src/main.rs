@@ -392,6 +392,7 @@ impl DesktopApp {
         if self.overlay_window_id.is_some()
             || self.longshot_window_id.is_some()
             || !self.pin_windows.is_empty()
+            || (cfg!(target_os = "macos") && self.dashboard_window_id.is_some())
             || history_active
         {
             subs.push(event::listen_with(|event, status, win_id| {
@@ -3810,7 +3811,7 @@ impl DesktopApp {
                     position: window::Position::Centered,
                     visible: true,
                     resizable: true,
-                    decorations: false,
+                    decorations: cfg!(target_os = "macos"),
                     transparent: false,
                     exit_on_close_request: false,
                     platform_specific,
@@ -4302,6 +4303,35 @@ impl DesktopApp {
                 modifiers,
                 repeat,
             } => {
+                if !repeat && modifiers == keyboard::Modifiers::COMMAND {
+                    if let keyboard::Key::Character(ch) = key.as_ref() {
+                        let mac = cfg!(target_os = "macos");
+                        let dashboard = self.dashboard_window_id == Some(win_id);
+                        match ch {
+                            "q" | "Q" if mac => return self.update(Message::Quit),
+                            "w" | "W" if mac && dashboard => {
+                                return self.update(Message::WindowCloseRequested(win_id))
+                            }
+                            "m" | "M" if mac && dashboard => return window::minimize(win_id, true),
+                            _ => {}
+                        }
+                        if let Some(WindowKind::Pin(pin)) = self.windows.get(&win_id) {
+                            let action = match ch {
+                                "w" | "W" if mac => Some(PinMessage::ClosePin),
+                                "c" | "C" => Some(PinMessage::CopyPin),
+                                "s" | "S"
+                                    if matches!(pin.pin.content, PinContent::Image { .. }) =>
+                                {
+                                    Some(PinMessage::SaveAs)
+                                }
+                                _ => None,
+                            };
+                            if let Some(action) = action {
+                                return self.handle_pin_message(win_id, action);
+                            }
+                        }
+                    }
+                }
                 if self.overlay_window_id.is_some() {
                     return self.handle_overlay_key(key, modifiers);
                 }

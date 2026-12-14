@@ -524,31 +524,34 @@ pub fn view_dashboard(st: &DashboardState) -> Element<'_, DashboardMessage> {
         DashboardTab::About => tr(lang, "关于", "About"),
     };
 
-    // Merged frameless titlebar integrated into the application page (cross-platform Windows & macOS)
-    let drag_region = mouse_area(
-        row![
-            container(text("Px").size(13).color(Color::WHITE))
-                .padding([3, 7])
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(pal.accent)),
-                    border: Border {
-                        radius: 6.0.into(),
-                        ..Default::default()
-                    },
+    let header = row![
+        container(text("Px").size(13).color(Color::WHITE))
+            .padding([3, 7])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(pal.accent)),
+                border: Border {
+                    radius: 6.0.into(),
                     ..Default::default()
-                }),
-            text("PxPaste").size(14).style(txt_primary),
-            text("·").size(13).style(txt_muted),
-            text(active_tab_title).size(12.5).style(txt_secondary),
-            Space::new().width(Length::Fill),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .width(Length::Fill)
-        .height(Length::Fill),
-    )
-    .on_press(DashboardMessage::StartDrag)
-    .on_double_click(DashboardMessage::ToggleMaximize);
+                },
+                ..Default::default()
+            }),
+        text("PxPaste").size(14).style(txt_primary),
+        text("·").size(13).style(txt_muted),
+        text(active_tab_title).size(12.5).style(txt_secondary),
+        Space::new().width(Length::Fill),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .width(Length::Fill)
+    .height(Length::Fill);
+    let drag_region: Element<'_, DashboardMessage> = if cfg!(target_os = "macos") {
+        header.into()
+    } else {
+        mouse_area(header)
+            .on_press(DashboardMessage::StartDrag)
+            .on_double_click(DashboardMessage::ToggleMaximize)
+            .into()
+    };
 
     let theme_label = if light {
         tr(lang, "夜间", "Dark")
@@ -562,20 +565,34 @@ pub fn view_dashboard(st: &DashboardState) -> Element<'_, DashboardMessage> {
     #[cfg(not(windows))]
     let (minimize, maximize, close) = ("\u{2014}", "\u{25a1}", "\u{2715}");
 
+    let controls = row![
+        drag_region,
+        titlebar_pill_btn(theme_label, DashboardMessage::QuickToggleTheme),
+        titlebar_pill_btn(lang_label, DashboardMessage::QuickToggleLanguage),
+    ];
+    let controls = if cfg!(target_os = "macos") {
+        controls
+    } else {
+        controls
+            .push(Space::new().width(6))
+            .push(win_ctrl_btn(
+                minimize,
+                false,
+                DashboardMessage::MinimizeWindow,
+            ))
+            .push(win_ctrl_btn(
+                maximize,
+                false,
+                DashboardMessage::ToggleMaximize,
+            ))
+            .push(win_ctrl_btn(close, true, DashboardMessage::CloseWindow))
+    };
     let titlebar = container(
-        row![
-            drag_region,
-            titlebar_pill_btn(theme_label, DashboardMessage::QuickToggleTheme),
-            titlebar_pill_btn(lang_label, DashboardMessage::QuickToggleLanguage),
-            Space::new().width(6),
-            win_ctrl_btn(minimize, false, DashboardMessage::MinimizeWindow),
-            win_ctrl_btn(maximize, false, DashboardMessage::ToggleMaximize),
-            win_ctrl_btn(close, true, DashboardMessage::CloseWindow),
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center)
-        .width(Length::Fill)
-        .height(Length::Fixed(40.0)),
+        controls
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .height(Length::Fixed(40.0)),
     )
     .padding([0, 10])
     .width(Length::Fill)
@@ -1395,11 +1412,19 @@ fn view_history(st: &DashboardState) -> Element<'_, DashboardMessage> {
             text(tr(lang, "截图历史", "Capture History"))
                 .size(20)
                 .style(txt_primary),
-            text(tr(
-                lang,
-                "↑ / ↓ 选择，Enter 或 Ctrl/Cmd+C 复制",
-                "↑ / ↓ to select, Enter or Ctrl/Cmd+C to copy",
-            ))
+            text(if cfg!(target_os = "macos") {
+                tr(
+                    lang,
+                    "↑ / ↓ 选择，回车或 ⌘C 复制",
+                    "↑ / ↓ to select, Return or ⌘C to copy",
+                )
+            } else {
+                tr(
+                    lang,
+                    "↑ / ↓ 选择，Enter 或 Ctrl+C 复制",
+                    "↑ / ↓ to select, Enter or Ctrl+C to copy",
+                )
+            })
             .size(12.5)
             .style(txt_muted),
         ]

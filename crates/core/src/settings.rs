@@ -28,7 +28,7 @@ impl Default for ShortcutSettings {
         {
             Self {
                 capture: "Cmd+Shift+1".to_string(),
-                capture_and_copy: "Cmd+Shift+3".to_string(),
+                capture_and_copy: "Cmd+Option+3".to_string(),
                 pin_clipboard: "Cmd+Shift+2".to_string(),
                 restore_last_closed: "Cmd+Shift+R".to_string(),
                 toggle_pins_visibility: "Cmd+Shift+H".to_string(),
