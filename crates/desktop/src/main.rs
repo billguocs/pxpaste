@@ -722,6 +722,12 @@ impl DesktopApp {
         }
     }
 
+    fn rejected_shortcuts(&self) -> &[String] {
+        self.hotkeys
+            .as_ref()
+            .map_or(&[], |hk| hk.rejected_shortcuts.as_slice())
+    }
+
     fn capture_shortcut_status(&self) -> CaptureShortcutStatus {
         self.hotkeys.as_ref().map_or(
             CaptureShortcutStatus::Unavailable,
@@ -767,6 +773,7 @@ impl DesktopApp {
         );
         dashboard.show_first_use_guide = self.first_use_guide.pending;
         dashboard.capture_shortcut_status = self.capture_shortcut_status();
+        dashboard.rejected_shortcuts = self.rejected_shortcuts().to_vec();
         dashboard
     }
 
@@ -782,6 +789,7 @@ impl DesktopApp {
         if let Some(WindowKind::Dashboard(existing)) = self.windows.get_mut(&dash_id) {
             existing.diagnostics = fresh.diagnostics;
             existing.capture_shortcut_status = fresh.capture_shortcut_status;
+            existing.rejected_shortcuts = fresh.rejected_shortcuts;
             existing.active_capture_shortcut = fresh.active_capture_shortcut;
             existing.settings = fresh.settings;
             existing.groups = fresh.groups;
@@ -3032,17 +3040,20 @@ impl DesktopApp {
                             self.prune_unused_memory();
                         }
                         let capture_status = self.capture_shortcut_status();
+                        let rejected = self.rejected_shortcuts().to_vec();
+                        let has_conflicts = !rejected.is_empty();
                         if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
                             d.capture_history_limit_input = saved.capture_history_limit.to_string();
                             d.capture_shortcut_status = capture_status;
+                            d.rejected_shortcuts = rejected;
                             d.active_capture_shortcut
                                 .clone_from(&saved.shortcuts.capture);
                         }
-                        let message = if capture_status == CaptureShortcutStatus::Rejected {
+                        let message = if has_conflicts {
                             tr(
                                 &saved.language,
-                                "设置已保存，但系统未接受区域截图快捷键。请换一组再试。",
-                                "Settings saved, but the system rejected the capture shortcut. Try another combination.",
+                                "设置已保存，但部分快捷键未生效。请查看全局快捷键提示。",
+                                "Settings saved, but some shortcuts are inactive. Check Global Hotkeys.",
                             )
                         } else {
                             tr(&saved.language, "设置已保存", "Settings saved")

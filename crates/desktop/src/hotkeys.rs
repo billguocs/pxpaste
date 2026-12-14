@@ -32,6 +32,7 @@ pub struct NativeHotkeys {
     registered: Vec<HotKey>,
     id_to_action: HashMap<u32, HotkeyAction>,
     context_escape: Option<HotKey>,
+    pub rejected_shortcuts: Vec<String>,
     capture_status: CaptureShortcutStatus,
 }
 
@@ -52,6 +53,7 @@ impl NativeHotkeys {
             registered: Vec::new(),
             id_to_action: HashMap::new(),
             context_escape: None,
+            rejected_shortcuts: Vec::new(),
             capture_status: CaptureShortcutStatus::Disabled,
         };
         this.apply_shortcuts(shortcuts);
@@ -88,6 +90,7 @@ impl NativeHotkeys {
             self.id_to_action.clear();
         }
 
+        self.rejected_shortcuts.clear();
         self.capture_status = CaptureShortcutStatus::Disabled;
         for (action, raw) in bindings(shortcuts) {
             let trimmed = raw.trim();
@@ -117,6 +120,7 @@ impl NativeHotkeys {
                         self.registered.push(hk);
                     }
                     Err(err) => {
+                        self.rejected_shortcuts.push(trimmed.to_owned());
                         if action == HotkeyAction::Capture {
                             self.capture_status = CaptureShortcutStatus::Rejected;
                         }
