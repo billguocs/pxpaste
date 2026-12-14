@@ -3812,6 +3812,20 @@ impl DesktopApp {
                     visible: true,
                     resizable: true,
                     decorations: cfg!(target_os = "macos"),
+                    #[cfg(windows)]
+                    icon: image::load_from_memory_with_format(
+                        include_bytes!("../../../assets/icons/32x32.png"),
+                        image::ImageFormat::Png,
+                    )
+                    .ok()
+                    .and_then(|image| {
+                        window::icon::from_rgba(
+                            image.to_rgba8().into_raw(),
+                            image.width(),
+                            image.height(),
+                        )
+                        .ok()
+                    }),
                     transparent: false,
                     exit_on_close_request: false,
                     platform_specific,
