@@ -392,6 +392,18 @@ impl Storage {
             .ok_or_else(|| CoreError::PinNotFound(pin_id.to_string()))
     }
 
+    /// Native window IDs belong to one session and may be reused by other apps.
+    pub fn close_session_pins(&self, restore: bool) -> CoreResult<()> {
+        for mut pin in self.list_pins(false)? {
+            if !restore || matches!(pin.content, PinContent::LiveWindow { .. }) {
+                pin.updated_at = Utc::now();
+                pin.closed_at = Some(pin.updated_at);
+                self.upsert_pin(&pin)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn list_pins(&self, include_closed: bool) -> CoreResult<Vec<PinItem>> {
         let sql = if include_closed {
             r#"
@@ -1101,6 +1113,33 @@ mod tests {
         assert_eq!(storage.list_history(10).unwrap().len(), 4);
         drop(storage);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn session_cleanup_preserves_only_restorable_pins() {
+        let dir = temp_data_dir("pin-session");
+        let storage = Storage::open(&dir).unwrap();
+        let live = PinItem::new_live_window(
+            DEFAULT_GROUP_ID,
+            7,
+            "source".into(),
+            0,
+            0,
+            1920,
+            1080,
+            0.0,
+            0.0,
+            1.0,
+        );
+        let image = PinItem::new_image(DEFAULT_GROUP_ID, "doc".into(), 120, 80, 1.0, 0.0, 0.0, 1.0);
+        storage.upsert_pin(&live).unwrap();
+        storage.upsert_pin(&image).unwrap();
+        storage.close_session_pins(true).unwrap();
+        assert!(!storage.get_pin(&live.id).unwrap().is_open());
+        assert!(storage.get_pin(&image.id).unwrap().is_open());
+        storage.close_session_pins(false).unwrap();
+        assert!(storage.list_pins(false).unwrap().is_empty());
+        assert_eq!(storage.list_pins(true).unwrap().len(), 2);
     }
 
     #[test]

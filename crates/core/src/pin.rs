@@ -272,6 +272,15 @@ impl PinItem {
         }
     }
 
+    pub fn live_size(width: u32, height: u32, zoom: f64) -> (f64, f64) {
+        let w = width.max(1) as f64;
+        let h = height.max(1) as f64;
+        let fit = (960.0 / w).min(720.0 / h).min(1.0);
+        let min_scale = (60.0 / w).max(48.0 / h);
+        let scale = (fit * zoom).max(min_scale).min(4096.0 / w.max(h));
+        (w * scale, h * scale)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new_live_window(
         group_id: impl Into<String>,
@@ -285,6 +294,7 @@ impl PinItem {
         y: f64,
         opacity: f64,
     ) -> Self {
+        let (base_width, base_height) = Self::live_size(crop_w, crop_h, 1.0);
         let now = Utc::now();
         Self {
             id: Uuid::new_v4().to_string(),
@@ -300,8 +310,8 @@ impl PinItem {
             },
             x,
             y,
-            base_width: (crop_w as f64).clamp(160.0, 960.0),
-            base_height: (crop_h as f64).clamp(120.0, 720.0),
+            base_width,
+            base_height,
             zoom: 1.0,
             opacity: opacity.clamp(0.15, 1.0),
             click_through: false,
@@ -375,4 +385,21 @@ pub struct HistoryEntry {
     pub scale_factor: f64,
     pub action: String,
     pub created_at: DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod live_size_tests {
+    use super::PinItem;
+
+    #[test]
+    fn preserves_window_aspect_at_all_zoom_levels() {
+        for (w, h) in [(1920, 1080), (800, 1600), (3440, 1440), (100, 80)] {
+            for zoom in [0.2, 1.0, 6.0] {
+                let (x, y) = PinItem::live_size(w, h, zoom);
+                assert!((x / y - w as f64 / h as f64).abs() < 1e-9);
+                assert!(x <= 4096.0 && y <= 4096.0);
+            }
+        }
+        assert_eq!(PinItem::live_size(1920, 1080, 1.0), (960.0, 540.0));
+    }
 }

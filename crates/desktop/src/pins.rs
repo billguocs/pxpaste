@@ -144,6 +144,18 @@ impl PinViewState {
         }
     }
 
+    pub fn display_size(&self) -> Size {
+        if matches!(self.pin.content, PinContent::LiveWindow { .. }) {
+            let (w, h) = PinItem::live_size(self.source_width, self.source_height, self.pin.zoom);
+            Size::new(w as f32, h as f32)
+        } else {
+            Size::new(
+                self.pin.display_width().max(60.0) as f32,
+                self.pin.display_height().max(40.0) as f32,
+            )
+        }
+    }
+
     pub fn set_image(&mut self, img: RgbaImage) {
         self.source_width = img.width;
         self.source_height = img.height;
@@ -464,7 +476,13 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
                     iced_image::Image::new(handle.clone())
                         .width(Length::Fill)
                         .height(Length::Fill)
-                        .content_fit(iced::ContentFit::Fill)
+                        .content_fit(
+                            if matches!(state.pin.content, PinContent::LiveWindow { .. }) {
+                                iced::ContentFit::Contain
+                            } else {
+                                iced::ContentFit::Fill
+                            },
+                        )
                         .opacity(state.pin.opacity as f32),
                 )
                 .width(Length::Fill)

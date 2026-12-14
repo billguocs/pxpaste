@@ -317,6 +317,7 @@ impl DesktopApp {
 
         let mut boot_tasks: Vec<Task<Message>> = Vec::new();
 
+        app.close_session_pins();
         // Restore open pins from previous session if configured
         for pin in ops::startup_pins_to_restore(&app.state) {
             boot_tasks.push(app.open_pin_window(pin));
@@ -473,6 +474,13 @@ impl DesktopApp {
         Task::none()
     }
 
+    fn close_session_pins(&self) {
+        let restore = self.state.settings.read().restore_pins_on_startup;
+        if let Err(error) = self.state.storage.lock().close_session_pins(restore) {
+            warn!(%error, "failed to reconcile session pins");
+        }
+    }
+
     fn open_pin_window(&mut self, pin: PinItem) -> Task<Message> {
         if let Some(&existing_id) = self.pin_windows.get(&pin.id) {
             return window::gain_focus(existing_id);
@@ -485,6 +493,17 @@ impl DesktopApp {
                 .flatten(),
             _ => None,
         };
+        if initial_img.is_none()
+            && matches!(
+                pin.content,
+                PinContent::Image { .. } | PinContent::LiveWindow { .. }
+            )
+        {
+            if let Err(error) = ops::close_pin_record(&self.state, &pin.id) {
+                warn!(%error, "failed to close unavailable pin");
+            }
+            return Task::none();
+        }
         let groups = self
             .state
             .storage
@@ -504,8 +523,13 @@ impl DesktopApp {
         #[cfg(not(target_os = "windows"))]
         let platform_specific = window::settings::PlatformSpecific::default();
 
-        let disp_w = pin.display_width().max(60.0) as f32;
-        let disp_h = pin.display_height().max(40.0) as f32;
+        let is_light = is_light_mode(&self.state.settings.read().theme_mode);
+        let view_state = PinViewState::new(pin, initial_img, groups, lang, is_light);
+        let pin = &view_state.pin;
+        let Size {
+            width: disp_w,
+            height: disp_h,
+        } = view_state.display_size();
         let (pos_x, pos_y) = {
             let monitors = self.state.platform.enumerate_monitors().unwrap_or_default();
             if monitors.is_empty() {
@@ -537,8 +561,7 @@ impl DesktopApp {
         };
 
         let (win_id, open_task) = window::open(settings);
-        let is_light = is_light_mode(&self.state.settings.read().theme_mode);
-        let view_state = PinViewState::new(pin, initial_img, groups, lang, is_light);
+
         self.pin_windows.insert(pin_id.clone(), win_id);
         self.windows
             .insert(win_id, WindowKind::Pin(Box::new(view_state)));
@@ -1489,11 +1512,8 @@ impl DesktopApp {
                         Some(next_zoom),
                         None,
                     ) {
-                        let new_size = Size::new(
-                            updated.display_width().max(60.0) as f32,
-                            updated.display_height().max(40.0) as f32,
-                        );
                         pv.pin = updated;
+                        let new_size = pv.display_size();
                         pv.show_hud(format!("{}%", (pv.pin.zoom * 100.0).round() as i32));
                         return window::resize(win_id, new_size);
                     }
@@ -1505,11 +1525,8 @@ impl DesktopApp {
                 if let Ok(updated) =
                     ops::update_pin_geometry(&self.state, &pin_id, None, None, Some(1.0), None)
                 {
-                    let new_size = Size::new(
-                        updated.display_width().max(60.0) as f32,
-                        updated.display_height().max(40.0) as f32,
-                    );
                     pv.pin = updated;
+                    let new_size = pv.display_size();
                     pv.show_hud("100%");
                     return window::resize(win_id, new_size);
                 }
@@ -3736,11 +3753,15 @@ impl DesktopApp {
             }
             Message::LivePinFramesReady(results) => {
                 self.live_pin_in_flight = false;
+                let mut resizes = Vec::new();
                 for (wid, res) in results {
                     match res {
                         Ok(Some(img)) => {
                             if let Some(WindowKind::Pin(pv)) = self.windows.get_mut(&wid) {
-                                pv.set_live_frame(img);
+                                let previous = pv.display_size();
+                                if pv.set_live_frame(img) && pv.display_size() != previous {
+                                    resizes.push(window::resize(wid, pv.display_size()));
+                                }
                             }
                         }
                         Ok(None) => {
@@ -3758,7 +3779,7 @@ impl DesktopApp {
                         Err(_) => {}
                     }
                 }
-                Task::none()
+                Task::batch(resizes)
             }
 
             // Dock
@@ -4475,7 +4496,10 @@ impl DesktopApp {
                 Task::none()
             }
 
-            Message::Quit => iced::exit(),
+            Message::Quit => {
+                self.close_session_pins();
+                iced::exit()
+            }
         }
     }
 

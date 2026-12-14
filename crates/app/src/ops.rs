@@ -278,7 +278,7 @@ pub fn pin_live_window(state: &AppState, window_id: u64, title: String) -> Resul
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "target window is not visible or already closed".to_string())?;
     let settings = state.settings.read().clone();
-    let pin = PinItem::new_live_window(
+    let mut pin = PinItem::new_live_window(
         settings.active_group_id,
         window_id,
         title,
@@ -290,6 +290,11 @@ pub fn pin_live_window(state: &AppState, window_id: u64, title: String) -> Resul
         120.0,
         settings.default_pin_opacity,
     );
+    // Zero extent denotes the whole window, even after the source grows.
+    if let PinContent::LiveWindow { crop_w, crop_h, .. } = &mut pin.content {
+        *crop_w = 0;
+        *crop_h = 0;
+    }
     state
         .storage
         .lock()
@@ -325,8 +330,14 @@ pub fn capture_live_pin_frame(state: &AppState, pin_id: &str) -> Result<Option<R
 
     let cx = crop_x.max(0) as u32;
     let cy = crop_y.max(0) as u32;
-    if cx == 0 && cy == 0 && crop_w >= frame.width && crop_h >= frame.height {
+    if cx == 0
+        && cy == 0
+        && ((crop_w == 0 && crop_h == 0) || (crop_w >= frame.width && crop_h >= frame.height))
+    {
         return Ok(Some(frame));
+    }
+    if cx >= frame.width || cy >= frame.height {
+        return Ok(None);
     }
     let cw = crop_w.min(frame.width.saturating_sub(cx)).max(1);
     let ch = crop_h.min(frame.height.saturating_sub(cy)).max(1);
