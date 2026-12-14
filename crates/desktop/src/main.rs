@@ -658,6 +658,44 @@ impl DesktopApp {
         open_task.discard()
     }
 
+    fn pin_preview_handle(&self, id: &str, width: u32, height: u32) -> Option<iced_image::Handle> {
+        let doc = self.state.load_document_uncached(id).ok()?;
+        let image = downscale_rgba_fit(&composite_document(&doc), width, height);
+        Some(iced_image::Handle::from_rgba(
+            image.width,
+            image.height,
+            image.pixels,
+        ))
+    }
+
+    fn refresh_pin_thumbs(&mut self, win_id: window::Id) {
+        let Some(WindowKind::Dashboard(d)) = self.windows.get(&win_id) else {
+            return;
+        };
+        if d.active_tab != DashboardTab::Pins {
+            return;
+        }
+        let mut thumbs = HashMap::new();
+        for pin in d
+            .pins
+            .iter()
+            .filter(|p| p.group_id == d.settings.active_group_id)
+        {
+            let PinContent::Image { document_id, .. } = &pin.content else {
+                continue;
+            };
+            if thumbs.contains_key(document_id) {
+                continue;
+            }
+            if let Some(handle) = self.pin_preview_handle(document_id, 480, 288) {
+                thumbs.insert(document_id.clone(), handle);
+            }
+        }
+        if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+            d.pin_thumbs = thumbs;
+        }
+    }
+
     fn refresh_history_thumbs(&mut self, win_id: window::Id) {
         let Some(WindowKind::Dashboard(dashboard)) = self.windows.get(&win_id) else {
             return;
@@ -812,6 +850,7 @@ impl DesktopApp {
                 existing.selected_doc_id = fresh.selected_doc_id;
             }
         }
+        self.refresh_pin_thumbs(dash_id);
         if on_history {
             if matches!(self.windows.get(&dash_id), Some(WindowKind::Dashboard(d)) if d.showing_recently_deleted)
             {
@@ -1865,6 +1904,8 @@ impl DesktopApp {
                 let mut load_thumbs = false;
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
                     d.active_tab = tab;
+                    d.pin_preview = None;
+                    d.pin_thumbs.clear();
                     d.toast = None;
                     if d.showing_recently_deleted {
                         d.showing_recently_deleted = false;
@@ -1880,6 +1921,7 @@ impl DesktopApp {
                         d.preview_handle = None;
                     }
                 }
+                self.refresh_pin_thumbs(win_id);
                 if load_thumbs {
                     self.refresh_history_thumbs(win_id);
                 }
@@ -2036,6 +2078,15 @@ impl DesktopApp {
             DashboardMessage::RequestScreenPermission => {
                 let _ = self.state.platform.request_screen_recording_permission();
                 self.refresh_open_dashboard();
+                Task::none()
+            }
+            DashboardMessage::PreviewPin(id) => {
+                let preview = id
+                    .as_deref()
+                    .and_then(|id| self.pin_preview_handle(id, 1920, 1080));
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.pin_preview = preview.or_else(|| d.pin_thumbs.get(id.as_ref()?).cloned());
+                }
                 Task::none()
             }
             DashboardMessage::SelectGroup(gid) => {
