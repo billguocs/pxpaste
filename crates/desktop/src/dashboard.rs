@@ -123,6 +123,7 @@ pub enum DashboardMessage {
     ToggleGroupPins,
     RequestScreenPermission,
     // Pins tab
+    PreviewPin(Option<String>),
     SelectGroup(String),
     NewGroupNameChanged(String),
     CreateGroup,
@@ -234,6 +235,8 @@ pub struct DashboardState {
     history_kind: HistoryKind,
     history_matches: Vec<usize>,
     history_selection: Option<usize>,
+    pub pin_thumbs: HashMap<String, iced_image::Handle>,
+    pub pin_preview: Option<iced_image::Handle>,
     pub history_thumbs: HashMap<String, iced_image::Handle>,
     pub showing_recently_deleted: bool,
     pub recently_deleted: Vec<HistoryEntry>,
@@ -325,6 +328,8 @@ impl DashboardState {
             history_kind: HistoryKind::All,
             history_matches,
             history_selection,
+            pin_thumbs: HashMap::new(),
+            pin_preview: None,
             history_thumbs: HashMap::new(),
             showing_recently_deleted: false,
             recently_deleted: Vec::new(),
@@ -707,6 +712,36 @@ pub fn view_dashboard(st: &DashboardState) -> Element<'_, DashboardMessage> {
             ..Default::default()
         }
     });
+
+    let mut main_area = iced::widget::stack![main_area];
+    if let (DashboardTab::Pins, Some(handle)) = (st.active_tab, &st.pin_preview) {
+        let preview = container(
+            column![
+                dash_btn(
+                    tr(lang, "关闭预览", "Close preview"),
+                    false,
+                    false,
+                    DashboardMessage::PreviewPin(None)
+                ),
+                iced_image::Image::new(handle.clone())
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            ]
+            .spacing(10),
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|theme: &Theme| container::Style {
+            background: Some(Background::Color(
+                palette(matches!(theme, Theme::Light)).window_bg,
+            )),
+            ..Default::default()
+        });
+        main_area = main_area.push(iced::widget::opaque(
+            mouse_area(preview).on_press(DashboardMessage::PreviewPin(None)),
+        ));
+    }
 
     container(
         column![
@@ -1096,6 +1131,34 @@ fn view_overview(st: &DashboardState) -> Element<'_, DashboardMessage> {
         .into()
 }
 
+fn pin_thumbnail<'a>(st: &DashboardState, pin: &PinItem) -> Element<'a, DashboardMessage> {
+    let PinContent::Image { document_id, .. } = &pin.content else {
+        return Space::new().into();
+    };
+    let Some(handle) = st.pin_thumbs.get(document_id) else {
+        return text(tr(&st.settings.language, "无预览", "No preview"))
+            .size(11)
+            .style(txt_muted)
+            .into();
+    };
+    iced::widget::tooltip(
+        button(iced_image::Image::new(handle.clone()).width(100).height(60))
+            .padding(2)
+            .style(button::text)
+            .on_press(DashboardMessage::PreviewPin(Some(document_id.clone()))),
+        container(
+            iced_image::Image::new(handle.clone())
+                .width(400)
+                .height(240),
+        )
+        .padding(4)
+        .style(sub_row_style),
+        iced::widget::tooltip::Position::Right,
+    )
+    .gap(8)
+    .into()
+}
+
 fn view_pins(st: &DashboardState) -> Element<'_, DashboardMessage> {
     let lang = &st.settings.language;
     let active_gid = &st.settings.active_group_id;
@@ -1203,6 +1266,7 @@ fn view_pins(st: &DashboardState) -> Element<'_, DashboardMessage> {
             open_col = open_col.push(
                 container(
                     row![
+                        pin_thumbnail(st, p),
                         column![
                             text(pin_summary(lang, p)).size(13).style(txt_primary),
                             text(format!(
@@ -1274,6 +1338,7 @@ fn view_pins(st: &DashboardState) -> Element<'_, DashboardMessage> {
             closed_col = closed_col.push(
                 container(
                     row![
+                        pin_thumbnail(st, p),
                         text(pin_summary(lang, p)).size(13).style(txt_primary),
                         Space::new().width(Length::Fill),
                         dash_btn(
