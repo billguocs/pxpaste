@@ -557,15 +557,20 @@ pub fn view_dashboard(st: &DashboardState) -> Element<'_, DashboardMessage> {
     };
     let lang_label = if is_en(lang) { "中文" } else { "EN" };
 
+    #[cfg(windows)]
+    let (minimize, maximize, close) = ("\u{e921}", "\u{e922}", "\u{e8bb}");
+    #[cfg(not(windows))]
+    let (minimize, maximize, close) = ("\u{2014}", "\u{25a1}", "\u{2715}");
+
     let titlebar = container(
         row![
             drag_region,
             titlebar_pill_btn(theme_label, DashboardMessage::QuickToggleTheme),
             titlebar_pill_btn(lang_label, DashboardMessage::QuickToggleLanguage),
             Space::new().width(6),
-            win_ctrl_btn("—", false, DashboardMessage::MinimizeWindow),
-            win_ctrl_btn("□", false, DashboardMessage::ToggleMaximize),
-            win_ctrl_btn("✕", true, DashboardMessage::CloseWindow),
+            win_ctrl_btn(minimize, false, DashboardMessage::MinimizeWindow),
+            win_ctrl_btn(maximize, false, DashboardMessage::ToggleMaximize),
+            win_ctrl_btn(close, true, DashboardMessage::CloseWindow),
         ]
         .spacing(4)
         .align_y(Alignment::Center)
@@ -3116,8 +3121,16 @@ fn win_ctrl_btn<'a>(
     is_close: bool,
     msg: DashboardMessage,
 ) -> Element<'a, DashboardMessage> {
-    button(text(symbol).size(12.5))
-        .padding([4, 10])
+    #[cfg(windows)]
+    let icon = text(symbol)
+        .font(iced::Font::with_name("Segoe MDL2 Assets"))
+        .size(10)
+        .line_height(iced::widget::text::LineHeight::Relative(1.0));
+    #[cfg(not(windows))]
+    let icon = text(symbol).size(12.5);
+
+    button(container(icon).center_x(36).center_y(30))
+        .padding(0)
         .on_press(msg)
         .style(move |theme: &Theme, status| {
             let p = palette(matches!(theme, Theme::Light));
