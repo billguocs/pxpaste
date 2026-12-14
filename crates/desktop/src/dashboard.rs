@@ -654,19 +654,52 @@ pub fn view_dashboard(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 DashboardMessage::SelectTab(DashboardTab::About),
             ),
             Space::new().height(Length::Fill),
-            dash_btn(
-                tr(lang, "退出应用", "Quit App"),
-                false,
-                true,
-                DashboardMessage::QuitApp,
-            ),
-            text(tr(
-                lang,
-                "点右上角关闭将退回托盘常驻。",
-                "Closing this window minimizes to tray.",
-            ))
-            .size(11)
-            .style(txt_muted),
+            row![
+                iced::widget::tooltip(
+                    button(iced::widget::canvas(PowerIcon).width(18).height(18))
+                        .padding(9)
+                        .on_press(DashboardMessage::QuitApp)
+                        .style(|theme: &Theme, status| {
+                            let p = palette(matches!(theme, Theme::Light));
+                            button::Style {
+                                background: Some(Background::Color(
+                                    if matches!(
+                                        status,
+                                        button::Status::Hovered | button::Status::Pressed
+                                    ) {
+                                        p.danger_hover
+                                    } else {
+                                        p.danger_bg
+                                    },
+                                )),
+                                border: Border {
+                                    radius: 8.0.into(),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            }
+                        }),
+                    container(
+                        text(tr(lang, "退出应用", "Quit App"))
+                            .size(12)
+                            .style(txt_primary)
+                    )
+                    .padding(6)
+                    .style(sub_row_style),
+                    iced::widget::tooltip::Position::Top,
+                )
+                .gap(6),
+                text(tr(
+                    lang,
+                    "关闭窗口后仍在后台运行。",
+                    "Closing the window keeps PxPaste running."
+                ))
+                .width(Length::Fill)
+                .size(11)
+                .style(txt_muted),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
         ]
         .spacing(6),
     )
@@ -1165,11 +1198,22 @@ fn pin_thumbnail<'a>(st: &DashboardState, pin: &PinItem) -> Element<'a, Dashboar
             .style(txt_muted)
             .into();
     };
-    iced::widget::tooltip(
+    thumbnail_preview(
+        handle,
         button(iced_image::Image::new(handle.clone()).width(100).height(60))
             .padding(2)
             .style(button::text)
-            .on_press(DashboardMessage::PreviewPin(Some(document_id.clone()))),
+            .on_press(DashboardMessage::PreviewPin(Some(document_id.clone())))
+            .into(),
+    )
+}
+
+fn thumbnail_preview<'a>(
+    handle: &iced_image::Handle,
+    thumb: Element<'a, DashboardMessage>,
+) -> Element<'a, DashboardMessage> {
+    iced::widget::tooltip(
+        thumb,
         container(
             iced_image::Image::new(handle.clone())
                 .width(400)
@@ -1510,10 +1554,13 @@ fn view_history(st: &DashboardState) -> Element<'_, DashboardMessage> {
         for h in st.history_page_entries() {
             let thumb: Element<'_, DashboardMessage> =
                 if let Some(handle) = st.history_thumbs.get(&h.document_id) {
-                    iced_image::Image::new(handle.clone())
-                        .width(Length::Fixed(120.0))
-                        .height(Length::Fixed(72.0))
-                        .into()
+                    thumbnail_preview(
+                        handle,
+                        iced_image::Image::new(handle.clone())
+                            .width(120)
+                            .height(72)
+                            .into(),
+                    )
                 } else {
                     container(text("IMG").size(11).color(Color::from_rgb8(100, 116, 139)))
                         .width(Length::Fixed(120.0))
@@ -1768,10 +1815,13 @@ fn view_recently_deleted(st: &DashboardState) -> Element<'_, DashboardMessage> {
     for entry in st.recently_deleted_page_entries() {
         let thumb: Element<'_, DashboardMessage> =
             if let Some(handle) = st.history_thumbs.get(&entry.document_id) {
-                iced_image::Image::new(handle.clone())
-                    .width(Length::Fixed(120.0))
-                    .height(Length::Fixed(72.0))
-                    .into()
+                thumbnail_preview(
+                    handle,
+                    iced_image::Image::new(handle.clone())
+                        .width(120)
+                        .height(72)
+                        .into(),
+                )
             } else {
                 container(
                     text(tr(lang, "无预览", "No preview"))
@@ -3139,6 +3189,41 @@ fn titlebar_pill_btn<'a>(
             }
         })
         .into()
+}
+
+struct PowerIcon;
+
+impl iced::widget::canvas::Program<DashboardMessage> for PowerIcon {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &iced::Renderer,
+        _theme: &Theme,
+        bounds: iced::Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<iced::widget::canvas::Geometry> {
+        use iced::widget::canvas::{path, Frame, Path, Stroke};
+        use iced::{Point, Radians};
+
+        let mut frame = Frame::new(renderer, bounds.size());
+        let symbol = Path::new(|builder| {
+            builder.arc(path::Arc {
+                center: Point::new(9.0, 10.0),
+                radius: 6.5,
+                start_angle: Radians(-0.95),
+                end_angle: Radians(4.09),
+            });
+            builder.move_to(Point::new(9.0, 1.0));
+            builder.line_to(Point::new(9.0, 10.0));
+        });
+        frame.stroke(
+            &symbol,
+            Stroke::default().with_color(Color::WHITE).with_width(1.8),
+        );
+        vec![frame.into_geometry()]
+    }
 }
 
 fn win_ctrl_btn<'a>(

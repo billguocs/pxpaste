@@ -659,7 +659,12 @@ impl DesktopApp {
         open_task.discard()
     }
 
-    fn pin_preview_handle(&self, id: &str, width: u32, height: u32) -> Option<iced_image::Handle> {
+    fn document_preview_handle(
+        &self,
+        id: &str,
+        width: u32,
+        height: u32,
+    ) -> Option<iced_image::Handle> {
         let doc = self.state.load_document_uncached(id).ok()?;
         let image = downscale_rgba_fit(&composite_document(&doc), width, height);
         Some(iced_image::Handle::from_rgba(
@@ -688,7 +693,7 @@ impl DesktopApp {
             if thumbs.contains_key(document_id) {
                 continue;
             }
-            if let Some(handle) = self.pin_preview_handle(document_id, 480, 288) {
+            if let Some(handle) = self.document_preview_handle(document_id, 480, 288) {
                 thumbs.insert(document_id.clone(), handle);
             }
         }
@@ -703,13 +708,11 @@ impl DesktopApp {
         };
         let mut thumbs = HashMap::new();
         for h in dashboard.visible_history_entries() {
-            if let Ok(doc) = self.state.load_document_uncached(&h.document_id) {
-                let comp = composite_document(&doc);
-                let small = downscale_rgba_fit(&comp, 320, 180);
-                thumbs.insert(
-                    h.document_id.clone(),
-                    iced_image::Handle::from_rgba(small.width, small.height, small.pixels),
-                );
+            if thumbs.contains_key(&h.document_id) {
+                continue;
+            }
+            if let Some(handle) = self.document_preview_handle(&h.document_id, 480, 288) {
+                thumbs.insert(h.document_id.clone(), handle);
             }
         }
         if let Some(WindowKind::Dashboard(dashboard)) = self.windows.get_mut(&win_id) {
@@ -2084,7 +2087,7 @@ impl DesktopApp {
             DashboardMessage::PreviewPin(id) => {
                 let preview = id
                     .as_deref()
-                    .and_then(|id| self.pin_preview_handle(id, 1920, 1080));
+                    .and_then(|id| self.document_preview_handle(id, 1920, 1080));
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
                     d.pin_preview = preview.or_else(|| d.pin_thumbs.get(id.as_ref()?).cloned());
                 }
