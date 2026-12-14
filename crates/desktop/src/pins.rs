@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use iced::mouse;
 use iced::widget::{
-    button, canvas, column, container, image as iced_image, mouse_area, opaque, pin, row,
+    button, canvas, column, container, float, image as iced_image, mouse_area, opaque, pin, row,
     scrollable, stack, text, Space,
 };
 use iced::{
@@ -810,7 +810,7 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
             PinMessage::ClosePin,
         ));
 
-        let menu_card = container(items)
+        let menu_card = container(scrollable(items).height(Length::Shrink))
             .width(Length::Fixed(196.0))
             .padding(6)
             .style(move |_| container::Style {
@@ -823,15 +823,18 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
                 ..Default::default()
             });
 
-        let mx = state
-            .menu_pos
-            .x
-            .clamp(4.0, (state.pin.display_width() as f32 - 202.0).max(4.0));
-        let my = state
-            .menu_pos
-            .y
-            .clamp(4.0, (state.pin.display_height() as f32 - 220.0).max(4.0));
-        layers.push(pin(opaque(menu_card)).x(mx).y(my).into());
+        // Position after layout so group rows and wrapped labels are included.
+        let pos = state.menu_pos;
+        layers.push(
+            float(opaque(menu_card))
+                .translate(move |bounds, viewport| {
+                    iced::Vector::new(
+                        menu_offset(pos.x, bounds.width, viewport.width) - bounds.x,
+                        menu_offset(pos.y, bounds.height, viewport.height) - bounds.y,
+                    )
+                })
+                .into(),
+        );
     }
 
     stack(layers)
@@ -939,6 +942,12 @@ fn pin_tool_btn<'a>(
         .into()
 }
 
+fn menu_offset(cursor: f32, menu: f32, window: f32) -> f32 {
+    let space = (window - menu).max(0.0);
+    let margin = 4.0_f32.min(space / 2.0);
+    cursor.clamp(margin, space - margin)
+}
+
 fn menu_btn<'a>(
     label: impl Into<String>,
     danger: bool,
@@ -981,4 +990,18 @@ fn menu_btn<'a>(
             }
         })
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::menu_offset;
+
+    #[test]
+    fn pin_menu_stays_inside_window() {
+        assert_eq!(menu_offset(599.0, 256.0, 600.0), 340.0);
+        assert_eq!(menu_offset(599.0, 340.0, 600.0), 256.0);
+        assert_eq!(menu_offset(120.0, 256.0, 600.0), 120.0);
+        assert_eq!(menu_offset(47.0, 48.0, 48.0), 0.0);
+        assert_eq!(menu_offset(47.0, 46.0, 48.0), 1.0);
+    }
 }
