@@ -224,6 +224,7 @@ pub struct DashboardState {
     pub show_first_use_guide: bool,
     pub first_use_capture_copied: bool,
     pub capture_shortcut_status: CaptureShortcutStatus,
+    pub rejected_shortcuts: Vec<String>,
     pub active_capture_shortcut: String,
     pub settings: AppSettings,
     pub groups: Vec<PinGroup>,
@@ -314,6 +315,7 @@ impl DashboardState {
             show_first_use_guide: false,
             first_use_capture_copied: false,
             capture_shortcut_status: CaptureShortcutStatus::default(),
+            rejected_shortcuts: Vec::new(),
             active_capture_shortcut,
             diagnostics,
             settings,
@@ -2768,12 +2770,18 @@ fn view_settings(st: &DashboardState) -> Element<'_, DashboardMessage> {
                 &sc.toggle_pins_visibility,
                 DashboardMessage::ScToggleChanged,
             ),
-            text(capture_shortcut_status_text(
-                lang,
-                st.capture_shortcut_status
-            ))
-            .size(12)
-            .style(txt_muted),
+            if st.rejected_shortcuts.is_empty() {
+                text(capture_shortcut_status_text(lang, st.capture_shortcut_status))
+                    .size(12)
+                    .style(txt_muted)
+            } else {
+                let keys = st.rejected_shortcuts.join(", ");
+                text(format!("{} {keys}\n{}",
+                    tr(lang, "未生效的快捷键：", "Inactive shortcuts:"),
+                    tr(lang, "这些组合可能已被其他软件占用或由系统保留。请在上方修改后点击「保存设置」。",
+                       "Another app may be using these combinations, or the system may reserve them. Change them above and select Save Settings.")
+                )).size(13).style(txt_primary)
+            },
             dash_btn(
                 tr(lang, "保存设置", "Save Settings"),
                 true,
