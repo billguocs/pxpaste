@@ -858,7 +858,9 @@ pub fn is_frame_all_black(pixels: &[u8]) -> bool {
         return true;
     }
     pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .all(|p| p[0] <= 2 && p[1] <= 2 && p[2] <= 2)
 }
 
