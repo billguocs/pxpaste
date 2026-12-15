@@ -75,14 +75,19 @@ jobs:
           }
 
           function Test-Reinstall($file, $arguments) {
+            $otherExe = Join-Path $env:RUNNER_TEMP 'pxpaste.exe'
+            Copy-Item "$env:SystemRoot\System32\ping.exe" $otherExe -Force
+            $other = Start-Process -FilePath $otherExe -ArgumentList '-t 127.0.0.1' -WindowStyle Hidden -PassThru
             $app = Start-Process -FilePath $installedApp -WindowStyle Hidden -PassThru
             try {
               if ($app.WaitForExit(1000)) { throw 'PxPaste exited before the installer could be tested' }
               Invoke-Installer $file $arguments
+              if ($other.HasExited) { throw 'Installer stopped a process outside the target directory' }
               if (-not $app.WaitForExit(5000)) { throw 'PxPaste is still running after installation' }
               $expectedHash = (Get-FileHash target/release/pxpaste.exe).Hash
               if ((Get-FileHash $installedApp).Hash -ne $expectedHash) { throw 'Installed executable does not match the build' }
             } finally {
+              if (-not $other.HasExited) { Stop-Process -Id $other.Id -Force }
               if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
             }
           }

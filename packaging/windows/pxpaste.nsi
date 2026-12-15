@@ -59,7 +59,10 @@ FunctionEnd
   File "/oname=$PLUGINSDIR\ClosePxPaste.exe" "${HELPER_SOURCE}"
 retry:
   ClearErrors
-  ExecWait '"$PLUGINSDIR\ClosePxPaste.exe" "$INSTDIR\pxpaste.exe"' $0
+  StrCpy $1 2
+  IfSilent +2
+  StrCpy $1 5
+  ExecWait '"$PLUGINSDIR\ClosePxPaste.exe" "$INSTDIR\pxpaste.exe" $1' $0
   IfErrors failed
   StrCmp $0 0 unlocked
 failed:

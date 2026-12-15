@@ -33,7 +33,7 @@
     <Binary Id="CloseHelper" SourceFile="$(var.HelperSource)" />
     <CustomAction Id="StopPxPaste"
       BinaryRef="CloseHelper"
-      ExeCommand='"[INSTALLFOLDER]pxpaste.exe"'
+      ExeCommand='"[INSTALLFOLDER]pxpaste.exe" [UILevel]'
       Return="check" />
     <InstallExecuteSequence>
       <Custom Action="StopPxPaste" Before="InstallValidate" Condition="NOT UPGRADINGPRODUCTCODE" />
