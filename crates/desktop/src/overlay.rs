@@ -15,7 +15,8 @@ use pxpaste_app::state::AppState;
 use pxpaste_core::annotation::{AnnotationHistory, AnnotationKind, AnnotationObject, RgbaColor};
 use pxpaste_core::document::{CaptureSession, WindowCandidate};
 use pxpaste_core::geometry::{
-    sample_pixel_at_logical_point, LogicalRect, MonitorInfo, PhysicalRect, PointF64, SelectionShape,
+    sample_pixel_at_logical_point, selection_canvas, LogicalRect, MonitorInfo, PhysicalRect,
+    PointF64, SelectionCanvas, SelectionShape,
 };
 use pxpaste_core::settings::normalize_language;
 
@@ -267,11 +268,16 @@ impl OverlayViewState {
     }
 
     pub fn logical_to_doc_pixel(&self, pt: PointF64) -> PointF64 {
-        let Some(sel) = self.selection else {
-            return PointF64::new(0.0, 0.0);
-        };
-        let scale = self.anchor_scale();
-        PointF64::new((pt.x - sel.x) * scale, (pt.y - sel.y) * scale)
+        self.annotation_canvas()
+            .map_or(PointF64::new(0.0, 0.0), |canvas| canvas.to_pixel(pt))
+    }
+
+    pub fn annotation_canvas(&self) -> Option<SelectionCanvas> {
+        selection_canvas(
+            self.session.snapshots.iter().map(|s| &s.monitor),
+            self.effective_selection_bounds()?,
+            self.start_point,
+        )
     }
 
     pub fn hit_test_window(&self, pt: PointF64) -> Option<WindowCandidate> {
@@ -284,12 +290,7 @@ impl OverlayViewState {
     }
 
     pub fn anchor_scale(&self) -> f64 {
-        self.monitors
-            .iter()
-            .find(|m| m.monitor.logical_bounds.contains_point(self.start_point))
-            .or_else(|| self.monitors.first())
-            .map(|m| m.monitor.scale_factor)
-            .unwrap_or(1.0)
+        self.annotation_canvas().map_or(1.0, SelectionCanvas::scale)
     }
 
     pub fn pick_color(&mut self, p: PointF64) {
@@ -572,7 +573,8 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
             }
 
             // Render committed + draft annotations clipped inside locked selection
-            if let Some(sel) = self.state.selection {
+            let canvas = self.state.annotation_canvas();
+            if let Some(doc) = canvas {
                 let combined = self
                     .state
                     .annotations
@@ -583,20 +585,17 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
                         _ => obj,
                     })
                     .chain(self.state.draft_annotation.iter());
-                let sel_local = self.state.logical_rect_to_local(sel, bounds);
+                let sel_local = self.state.logical_rect_to_local(doc.bounds, bounds);
                 draw_annotations_preview(
                     &mut ui,
                     &self.state.session.snapshots,
-                    sel,
-                    self.state.anchor_scale(),
+                    doc,
                     sel_local,
                     combined,
                 );
                 if let Some(edit) = &self.state.edit {
-                    let sx =
-                        sel_local.width / (sel.width * self.state.anchor_scale()).max(1.0) as f32;
-                    let sy =
-                        sel_local.height / (sel.height * self.state.anchor_scale()).max(1.0) as f32;
+                    let sx = sel_local.width / doc.width as f32;
+                    let sy = sel_local.height / doc.height as f32;
                     for (pt, _) in edit.handles() {
                         let x = sel_local.x + pt.x as f32 * sx;
                         let y = sel_local.y + pt.y as f32 * sy;
@@ -641,22 +640,14 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
             };
             let sw = clamped_local.width.max(1.0);
             let sh = clamped_local.height.max(1.0);
+            // Keep the selection chrome outside the pixels that will be copied.
             ui.stroke_rectangle(
-                clamped_local.position(),
-                Size::new(sw, sh),
+                Point::new(clamped_local.x - 1.25, clamped_local.y - 1.25),
+                Size::new(sw + 2.5, sh + 2.5),
                 canvas::Stroke::default()
                     .with_color(border_color)
                     .with_width(2.5),
             );
-            if sw > 6.0 && sh > 6.0 {
-                ui.stroke_rectangle(
-                    Point::new(clamped_local.x + 1.5, clamped_local.y + 1.5),
-                    Size::new(sw - 3.0, sh - 3.0),
-                    canvas::Stroke::default()
-                        .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.55))
-                        .with_width(1.0),
-                );
-            }
 
             // 8 resize handles when selection is locked
             if self.state.selection.is_some()
@@ -668,9 +659,16 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
             }
 
             // Dimensions HUD pill above selection
-            let scale = self.state.anchor_scale();
-            let px_w = (rect.width * scale).round() as i32;
-            let px_h = (rect.height * scale).round() as i32;
+            let canvas = canvas.or_else(|| {
+                selection_canvas(
+                    self.state.session.snapshots.iter().map(|s| &s.monitor),
+                    rect,
+                    self.state.start_point,
+                )
+            });
+            let scale = canvas.map_or(1.0, SelectionCanvas::scale);
+            let px_w = canvas.map_or(0, |c| c.width);
+            let px_h = canvas.map_or(0, |c| c.height);
             let hud_text = if self.state.selection.is_some() {
                 format!("{px_w} × {px_h} px ({}%)", (scale * 100.0).round() as i32)
             } else {

@@ -362,11 +362,10 @@ impl OverlayViewState {
 
     pub fn drag_edit(&mut self, logical: PointF64) {
         let p = self.logical_to_doc_pixel(logical);
-        let scale = self.anchor_scale();
-        let (Some(sel), Some(edit)) = (self.selection, &mut self.edit) else {
+        let (Some(canvas), Some(edit)) = (self.annotation_canvas(), &mut self.edit) else {
             return;
         };
-        edit.transform(p, sel.width * scale, sel.height * scale);
+        edit.transform(p, canvas.width as f64, canvas.height as f64);
         match edit.object.kind {
             Kind::StepNumber { radius, .. } => self.tool_size.step = radius * 2.0,
             Kind::Text { font_size, .. } => self.tool_size.text = font_size,

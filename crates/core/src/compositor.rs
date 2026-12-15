@@ -236,21 +236,26 @@ fn stroke_rect(
     let inner_right = right - half;
     let inner_bottom = bottom - half;
 
+    // Pixel coverage of the outer box minus its hole. Clip only the iteration
+    // bounds, so a stroke centered on an image edge retains its visible half.
+    let overlap = |p: f64, lo: f64, hi: f64| ((p + 1.0).min(hi) - p.max(lo)).max(0.0);
     for py in outer_y0..outer_y1 {
-        let cy = py as f64 + 0.5;
-        for px in outer_x0..outer_x1 {
-            let cx = px as f64 + 0.5;
-            let inside_outer =
-                cx >= left - half && cx <= right + half && cy >= top - half && cy <= bottom + half;
-            let inside_inner = inner_left < inner_right
-                && inner_top < inner_bottom
-                && cx > inner_left
-                && cx < inner_right
-                && cy > inner_top
-                && cy < inner_bottom;
-            if inside_outer && !inside_inner {
-                canvas.blend_pixel(px, py, rgba);
+        let outer_y = overlap(py as f64, top - half, bottom + half);
+        let inner_y = overlap(py as f64, inner_top, inner_bottom);
+        let mut px = outer_x0;
+        while px < outer_x1 {
+            let x = px as f64;
+            if inner_y == 1.0 && x >= inner_left && x + 1.0 <= inner_right {
+                px = inner_right.floor() as u32;
+                continue;
             }
+            let coverage = outer_y * overlap(x, left - half, right + half)
+                - inner_y * overlap(x, inner_left, inner_right);
+            let alpha = (rgba[3] as f64 * coverage).round() as u8;
+            if alpha > 0 {
+                canvas.blend_pixel(px, py, [rgba[0], rgba[1], rgba[2], alpha]);
+            }
+            px += 1;
         }
     }
 }
@@ -1128,6 +1133,25 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rectangle_strokes_are_clipped_without_shifting_any_edge() {
+        let mut image = RgbaImage::new_transparent(20, 12);
+        stroke_rect(&mut image, 0.0, 0.0, 20.0, 12.0, 3.0, [255, 0, 0, 255]);
+        for y in 0..12 {
+            for x in 0..20 {
+                let dx = x.min(19 - x);
+                let dy = y.min(11 - y);
+                let expected = match (dx, dy) {
+                    (0, _) | (_, 0) => 255,
+                    (1, 1) => 191,
+                    (1, _) | (_, 1) => 128,
+                    _ => 0,
+                };
+                assert_eq!(image.get_pixel(x, y).unwrap()[3], expected, "({x},{y})");
+            }
+        }
+    }
+
     #[test]
     fn tapered_arrows_widen_towards_the_head_and_render_short_drags() {
         let mut image = super::RgbaImage::new_transparent(240, 100);

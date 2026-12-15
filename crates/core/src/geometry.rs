@@ -245,6 +245,85 @@ pub fn virtual_desktop_bounds(monitors: &[MonitorInfo]) -> LogicalRect {
     LogicalRect::new(min_x, min_y, max_x - min_x, max_y - min_y)
 }
 
+/// Pixel-aligned desktop extent of the actual output bitmap. On Windows all
+/// monitor bounds are normalized to the primary DPI, even when native DPIs differ.
+#[derive(Debug, Clone, Copy)]
+pub struct SelectionCanvas {
+    pub bounds: LogicalRect,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl SelectionCanvas {
+    pub fn to_pixel(self, p: PointF64) -> PointF64 {
+        PointF64::new(
+            (p.x - self.bounds.x) * self.width as f64 / self.bounds.width,
+            (p.y - self.bounds.y) * self.height as f64 / self.bounds.height,
+        )
+    }
+    pub fn scale(self) -> f64 {
+        self.width as f64 / self.bounds.width
+    }
+}
+
+fn selection_hits<'a>(
+    monitors: impl Iterator<Item = &'a MonitorInfo>,
+    selection: LogicalRect,
+) -> impl Iterator<Item = (&'a MonitorInfo, LogicalRect, PhysicalRect)> {
+    monitors.filter_map(move |m| {
+        let intersection = selection.intersect(&m.logical_bounds)?;
+        Some((m, intersection, m.logical_to_source_pixels(intersection)?))
+    })
+}
+
+fn selection_scale<'a>(
+    mut monitors: impl Iterator<Item = &'a MonitorInfo>,
+    start: PointF64,
+    first: &MonitorInfo,
+) -> f64 {
+    monitors
+        .find(|m| m.logical_bounds.contains_point_inclusive(start))
+        .unwrap_or(first)
+        .scale_factor
+}
+
+pub fn selection_canvas<'a>(
+    monitors: impl Iterator<Item = &'a MonitorInfo> + Clone,
+    selection: LogicalRect,
+    start: PointF64,
+) -> Option<SelectionCanvas> {
+    let mut hits = selection_hits(monitors.clone(), selection);
+    let (first, _, src) = hits.next()?;
+    if hits.next().is_none() {
+        let b = first.logical_bounds;
+        let dx = b.width / first.physical_width as f64;
+        let dy = b.height / first.physical_height as f64;
+        return Some(SelectionCanvas {
+            bounds: LogicalRect::new(
+                b.x + src.x as f64 * dx,
+                b.y + src.y as f64 * dy,
+                src.width as f64 * dx,
+                src.height as f64 * dy,
+            ),
+            width: src.width,
+            height: src.height,
+        });
+    }
+    let scale = selection_scale(monitors, start, first);
+    let width = (selection.width * scale).round().max(1.0) as u32;
+    let height = (selection.height * scale).round().max(1.0) as u32;
+    Some(SelectionCanvas {
+        bounds: LogicalRect::new(
+            selection.x,
+            selection.y,
+            width as f64 / scale,
+            height as f64 / scale,
+        ),
+        width,
+        height,
+    })
+}
+
 /// Maps a logical selection rectangle across one or more monitors following the PxPaste spec:
 /// - Intersect selection with each monitor's logical bounds, then map to native pixels.
 /// - Single-monitor selection preserves exact native source pixel resolution.
@@ -259,15 +338,7 @@ pub fn map_selection_across_monitors(
         return None;
     }
 
-    let mut hits: Vec<(&MonitorInfo, LogicalRect, PhysicalRect)> = Vec::new();
-    for monitor in monitors {
-        if let Some(intersection) = selection.intersect(&monitor.logical_bounds) {
-            if let Some(src_px) = monitor.logical_to_source_pixels(intersection) {
-                hits.push((monitor, intersection, src_px));
-            }
-        }
-    }
-
+    let hits: Vec<_> = selection_hits(monitors.iter(), selection).collect();
     if hits.is_empty() {
         return None;
     }
@@ -292,11 +363,7 @@ pub fn map_selection_across_monitors(
     }
 
     // Multi-monitor path: determine canvas scale from monitor containing start_point.
-    let anchor_scale = monitors
-        .iter()
-        .find(|m| m.logical_bounds.contains_point_inclusive(start_point))
-        .map(|m| m.scale_factor)
-        .unwrap_or_else(|| hits[0].0.scale_factor);
+    let anchor_scale = selection_scale(monitors.iter(), start_point, hits[0].0);
 
     let canvas_width = (selection.width * anchor_scale).round().max(1.0) as u32;
     let canvas_height = (selection.height * anchor_scale).round().max(1.0) as u32;
@@ -463,11 +530,13 @@ pub fn compose_shaped_selection_image(
         return Some((img, mapping));
     }
 
-    let scale = mapping.canvas_scale_factor.max(0.01);
+    let canvas = selection_canvas(snapshots.iter().map(|s| &s.monitor), bounds, start_point)?;
+    let dx = canvas.bounds.width / img.width as f64;
+    let dy = canvas.bounds.height / img.height as f64;
     for py in 0..img.height {
-        let ly = bounds.y + (py as f64 + 0.5) / scale;
+        let ly = canvas.bounds.y + (py as f64 + 0.5) * dy;
         for px in 0..img.width {
-            let lx = bounds.x + (px as f64 + 0.5) / scale;
+            let lx = canvas.bounds.x + (px as f64 + 0.5) * dx;
             if !shape.contains_logical_point(PointF64::new(lx, ly)) {
                 img.set_pixel(px, py, [0, 0, 0, 0]);
             }
@@ -612,6 +681,35 @@ mod tests {
             rotation: MonitorRotation::Deg0,
             is_primary,
         }
+    }
+
+    #[test]
+    fn annotation_pixels_track_the_clipped_native_crop_on_a_mixed_dpi_desktop() {
+        // Windows normalizes the secondary monitor's logical bounds to the
+        // primary's 125% scale, despite its own 200% DPI setting.
+        let mut m = make_monitor("secondary", -800.0, 0.0, 800.0, 600.0, 1.25, false);
+        m.scale_factor = 2.0;
+        let monitors = [m];
+        let start = PointF64::new(-810.0, -8.0);
+        let selection = LogicalRect::new(start.x, start.y, 410.2, 208.2);
+        let doc = selection_canvas(monitors.iter(), selection, start).unwrap();
+        let mapping = map_selection_across_monitors(&monitors, selection, start).unwrap();
+        assert_eq!(
+            (doc.width, doc.height),
+            (mapping.canvas_width, mapping.canvas_height)
+        );
+        assert_eq!(
+            doc.to_pixel(PointF64::new(-800.0, 0.0)),
+            PointF64::new(0.0, 0.0)
+        );
+        assert_eq!(
+            doc.to_pixel(PointF64::new(-404.0, 196.0)),
+            PointF64::new(495.0, 245.0)
+        );
+        assert_eq!(
+            doc.to_pixel(PointF64::new(-400.0, 200.0)),
+            PointF64::new(500.0, 250.0)
+        );
     }
 
     #[test]

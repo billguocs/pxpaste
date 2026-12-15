@@ -2,11 +2,12 @@ use iced::widget::canvas;
 use iced::{Color, Point, Rectangle, Size};
 use pxpaste_core::annotation::{AnnotationKind, AnnotationObject, RgbaColor};
 use pxpaste_core::document::MonitorSnapshot;
-use pxpaste_core::geometry::{sample_pixel_at_logical_point, LogicalRect, PointF64};
+use pxpaste_core::geometry::{sample_pixel_at_logical_point, PointF64, SelectionCanvas};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pxpaste_core::geometry::LogicalRect;
 
     #[test]
     fn annotation_preview_uses_selection_origin_at_different_dpi_scales() {
@@ -27,7 +28,17 @@ mod tests {
                     filled: false,
                 },
             );
-            draw_annotations_preview(&mut frame, &[], selection, scale, local, &[annotation]);
+            draw_annotations_preview(
+                &mut frame,
+                &[],
+                SelectionCanvas {
+                    bounds: selection,
+                    width: (400.0 * scale) as u32,
+                    height: (200.0 * scale) as u32,
+                },
+                local,
+                &[annotation],
+            );
             let iced_tiny_skia::geometry::Geometry::Live { primitives, .. } = frame.into_geometry()
             else {
                 panic!("expected uncached preview geometry");
@@ -37,6 +48,55 @@ mod tests {
                 primitives[0].visible_bounds(),
                 Rectangle::new(Point::new(720.0, 530.0), Size::new(80.0, 60.0),)
             );
+        }
+    }
+
+    #[test]
+    fn preview_and_copy_share_the_bottom_right_corner() {
+        use pxpaste_core::{compositor::composite_with_annotations, document::RgbaImage};
+        let renderer = iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0));
+        let doc = SelectionCanvas {
+            bounds: LogicalRect::new(-320.0, 24.0, 320.0, 160.0),
+            width: 400,
+            height: 200,
+        };
+        let start = doc.to_pixel(PointF64::new(-40.0, 144.0));
+        let end = doc.to_pixel(PointF64::new(0.0, 184.0));
+        let annotations = [AnnotationObject::new(
+            PALETTE[0],
+            2.0,
+            1.0,
+            AnnotationKind::Rect {
+                x: start.x,
+                y: start.y,
+                width: end.x - start.x,
+                height: end.y - start.y,
+                filled: false,
+            },
+        )];
+        let mut frame = canvas::Frame::new(&renderer, Size::new(800.0, 600.0));
+        let local = Rectangle::new(Point::new(80.0, 64.0), Size::new(320.0, 160.0));
+        draw_annotations_preview(&mut frame, &[], doc, local, &annotations);
+        let iced_tiny_skia::geometry::Geometry::Live { primitives, .. } = frame.into_geometry()
+        else {
+            panic!("expected preview")
+        };
+        assert_eq!(
+            primitives[0].visible_bounds(),
+            Rectangle::new(Point::new(360.0, 184.0), Size::new(40.0, 40.0))
+        );
+        let copy = composite_with_annotations(
+            &RgbaImage::new_transparent(doc.width, doc.height),
+            &annotations,
+        );
+        for (x, y, alpha) in [
+            (350, 175, 255),
+            (399, 175, 255),
+            (398, 175, 0),
+            (375, 199, 255),
+            (375, 198, 0),
+        ] {
+            assert_eq!(copy.get_pixel(x, y).unwrap()[3], alpha);
         }
     }
 
@@ -90,8 +150,11 @@ mod tests {
             draw_annotations_preview(
                 &mut frame,
                 &[],
-                LogicalRect::new(-300.0, 100.0, 400.0, 200.0),
-                1.0,
+                SelectionCanvas {
+                    bounds: LogicalRect::new(-300.0, 100.0, 400.0, 200.0),
+                    width: 400,
+                    height: 200,
+                },
                 local,
                 std::slice::from_ref(&annotation),
             );
@@ -202,8 +265,7 @@ fn ellipse_path(cx: f32, cy: f32, rx: f32, ry: f32) -> canvas::Path {
 pub fn draw_annotations_preview<'a, Renderer: iced::advanced::graphics::geometry::Renderer>(
     frame: &mut canvas::Frame<Renderer>,
     snapshots: &[MonitorSnapshot],
-    selection: LogicalRect,
-    anchor_scale: f64,
+    doc: SelectionCanvas,
     local_sel: Rectangle,
     annotations: impl IntoIterator<Item = &'a AnnotationObject>,
 ) {
@@ -211,8 +273,8 @@ pub fn draw_annotations_preview<'a, Renderer: iced::advanced::graphics::geometry
         return;
     }
 
-    let doc_w = (selection.width * anchor_scale).max(1.0);
-    let doc_h = (selection.height * anchor_scale).max(1.0);
+    let doc_w = doc.width as f64;
+    let doc_h = doc.height as f64;
     let sx = local_sel.width as f64 / doc_w;
     let sy = local_sel.height as f64 / doc_h;
     let s_avg = (sx + sy) * 0.5;
@@ -221,8 +283,8 @@ pub fn draw_annotations_preview<'a, Renderer: iced::advanced::graphics::geometry
         |dx: f64, dy: f64| -> Point { Point::new((dx * sx) as f32, (dy * sy) as f32) };
     let doc_to_logical = |dx: f64, dy: f64| -> PointF64 {
         PointF64::new(
-            selection.x + dx / anchor_scale,
-            selection.y + dy / anchor_scale,
+            doc.bounds.x + dx * doc.bounds.width / doc_w,
+            doc.bounds.y + dy * doc.bounds.height / doc_h,
         )
     };
 
@@ -235,7 +297,7 @@ pub fn draw_annotations_preview<'a, Renderer: iced::advanced::graphics::geometry
                 continue;
             }
             let color = rgba_to_iced(obj.color, obj.opacity);
-            let sw = (obj.stroke_width * s_avg).max(1.2) as f32;
+            let sw = (obj.stroke_width.max(1.0) * s_avg) as f32;
 
             match &obj.kind {
                 AnnotationKind::Rect {
