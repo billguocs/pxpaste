@@ -23,6 +23,7 @@ pub struct Edit {
     drag: Option<Drag>,
     pub object: AnnotationObject,
     previous: Tool,
+    previous_sample: Option<pxpaste_core::annotation::RgbaColor>,
     previous_color: usize,
     previous_sizes: crate::tool_size::ToolSize,
     pub number_input: Option<String>,
@@ -384,6 +385,8 @@ impl OverlayViewState {
             return false;
         };
         let previous_color = self.active_color_idx;
+        let previous_sample = self.sampled;
+        self.sampled = (!PALETTE.contains(&obj.color)).then_some(obj.color);
         let previous_sizes = self.tool_size.clone();
         self.active_tool = tool;
         self.active_color_idx = PALETTE.iter().position(|&c| c == obj.color).unwrap_or(0);
@@ -407,6 +410,7 @@ impl OverlayViewState {
             drag: None,
             object: obj.clone(),
             previous,
+            previous_sample,
             previous_color,
             previous_sizes,
             number_input: match obj.kind {
@@ -466,6 +470,7 @@ impl OverlayViewState {
         self.drag_mode = DragMode::None;
         self.active_tool = edit.previous;
         self.tool_size = edit.previous_sizes;
+        self.sampled = edit.previous_sample;
         self.active_color_idx = edit.previous_color;
     }
 }
@@ -492,6 +497,7 @@ mod tests {
                 },
             ),
             previous: Tool::Select,
+            previous_sample: None,
             previous_color: 0,
             previous_sizes: Default::default(),
             number_input: None,
@@ -528,6 +534,7 @@ mod tests {
             drag: None,
             object: original.clone(),
             previous: Tool::Select,
+            previous_sample: None,
             previous_color: 0,
             previous_sizes: Default::default(),
             number_input: Some("1".into()),

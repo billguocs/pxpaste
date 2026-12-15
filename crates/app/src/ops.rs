@@ -1119,9 +1119,46 @@ pub fn cancel_long_screenshot(state: &AppState) {
 
 // ===================== Screen Recorder & Recovery =====================
 
+#[derive(Clone, Copy)]
+pub enum RecordingSource {
+    Region(LogicalRect),
+    Window(u64),
+}
+
+impl RecordingSource {
+    fn frame(self, backend: &dyn pxpaste_platform::PlatformBackend) -> Result<RgbaImage, String> {
+        match self {
+            Self::Region(rect) => backend
+                .capture_logical_region(rect)
+                .map_err(|e| e.to_string()),
+            Self::Window(id) => backend
+                .record_window_frame(id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Window unavailable".to_string()),
+        }
+    }
+}
+
+fn fit_recording_frame(img: RgbaImage, w: u32, h: u32) -> RgbaImage {
+    if (img.width, img.height) == (w, h) {
+        return img;
+    }
+    let small = crate::state::downscale_rgba_fit(&img, w, h);
+    let mut canvas = RgbaImage::new_filled(w, h, [0, 0, 0, 255]);
+    let offset_x = (w - small.width) / 2;
+    let offset_y = (h - small.height) / 2;
+    let len = small.width as usize * 4;
+    for y in 0..small.height {
+        let dst = (((offset_y + y) * w + offset_x) * 4) as usize;
+        let src = y as usize * len;
+        canvas.pixels[dst..dst + len].copy_from_slice(&small.pixels[src..src + len]);
+    }
+    canvas
+}
+
 pub fn start_recording(
     state: &AppState,
-    region: LogicalRect,
+    source: RecordingSource,
     fps: u32,
     record_system_audio: bool,
     record_mic: bool,
@@ -1135,10 +1172,7 @@ pub fn start_recording(
     let session_id = chrono::Local::now()
         .format("rec-%Y%m%d-%H%M%S-%3f")
         .to_string();
-    let first = state
-        .platform
-        .capture_logical_region(region)
-        .map_err(|e| e.to_string())?;
+    let first = source.frame(state.platform.as_ref())?;
     let (w, h) = (first.width, first.height);
 
     let max_frames = (target_fps as usize) * 600;
@@ -1181,6 +1215,7 @@ pub fn start_recording(
     let capture_thread = std::thread::spawn(move || {
         let backend = create_platform_backend();
         let started = Instant::now();
+        let mut failures = 0;
         let mut deadline = started + interval;
         while !stop_clone.load(Ordering::Relaxed) {
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
@@ -1189,9 +1224,16 @@ pub fn start_recording(
                 break;
             }
             let ts = started.elapsed().as_millis() as u64;
-            if let Ok(img) = backend.capture_logical_region(region) {
+            if let Ok(img) = source.frame(backend.as_ref()) {
+                failures = 0;
+                let img = fit_recording_frame(img, w, h);
                 let keep_going = store_clone.lock().push_frame(ts, &img).unwrap_or(false);
                 if !keep_going {
+                    break;
+                }
+            } else {
+                failures += 1;
+                if failures >= target_fps {
                     break;
                 }
             }
@@ -1415,4 +1457,19 @@ pub fn load_recoverable_recording(
         input_cfg: InputOverlayConfig::default(),
     });
     Ok(summary)
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+
+    #[test]
+    fn resized_window_keeps_original_canvas_and_aspect() {
+        let img = RgbaImage::new_filled(8, 4, [20, 30, 40, 255]);
+        let frame = fit_recording_frame(img, 4, 4);
+        assert_eq!((frame.width, frame.height), (4, 4));
+        assert_eq!(&frame.pixels[..4], &[0, 0, 0, 255]);
+        assert_eq!(&frame.pixels[16..20], &[20, 30, 40, 255]);
+        assert_eq!(&frame.pixels[48..52], &[0, 0, 0, 255]);
+    }
 }

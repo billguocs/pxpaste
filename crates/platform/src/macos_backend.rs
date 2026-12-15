@@ -49,6 +49,28 @@ impl MacOsBackend {
     }
 }
 
+fn window_pixels(cg_image: &core_graphics::image::CGImage) -> RgbaImage {
+    let w = cg_image.width() as u32;
+    let h = cg_image.height() as u32;
+    let bpr = cg_image.bytes_per_row();
+    let raw = cg_image.data();
+    let slice = raw.bytes();
+    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    for y in 0..(h as usize) {
+        let row = &slice[y * bpr..y * bpr + (w as usize) * 4];
+        let dst = &mut rgba[y * (w as usize) * 4..(y + 1) * (w as usize) * 4];
+        for x in 0..(w as usize) {
+            let i = x * 4;
+            dst[i] = row[i + 2];
+            dst[i + 1] = row[i + 1];
+            dst[i + 2] = row[i];
+            dst[i + 3] = 255;
+        }
+    }
+
+    RgbaImage::new(w, h, rgba)
+}
+
 impl PlatformBackend for MacOsBackend {
     fn platform_name(&self) -> &'static str {
         "macos"
@@ -142,33 +164,68 @@ impl PlatformBackend for MacOsBackend {
             let cg_image = display.image().ok_or_else(|| {
                 PlatformError::CaptureFailed(format!("failed to capture macOS display {id_num}"))
             })?;
-            let w = cg_image.width() as u32;
-            let h = cg_image.height() as u32;
-            let bpr = cg_image.bytes_per_row();
-            let raw = cg_image.data();
-            let slice = raw.bytes();
-            let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
-            for y in 0..(h as usize) {
-                let row = &slice[y * bpr..y * bpr + (w as usize) * 4];
-                let dst = &mut rgba[y * (w as usize) * 4..(y + 1) * (w as usize) * 4];
-                for x in 0..(w as usize) {
-                    let i = x * 4;
-                    dst[i] = row[i + 2];
-                    dst[i + 1] = row[i + 1];
-                    dst[i + 2] = row[i];
-                    dst[i + 3] = 255;
-                }
-            }
             snapshots.push(MonitorSnapshot {
                 monitor,
-                image: RgbaImage::new(w, h, rgba),
+                image: window_pixels(&cg_image),
             });
         }
         Ok(snapshots)
     }
 
     fn enumerate_visible_windows(&self) -> PlatformResult<Vec<WindowCandidate>> {
-        Ok(Vec::new())
+        use core_foundation::{dictionary::CFDictionary, number::CFNumber, string::CFString};
+        use core_graphics::{geometry::CGRect, window as cg};
+        let Some(windows) = cg::create_window_list(
+            cg::kCGWindowListOptionOnScreenOnly | cg::kCGWindowListExcludeDesktopElements,
+            0,
+        )
+        .and_then(cg::create_description_from_array) else {
+            return Ok(Vec::new());
+        };
+        Ok(windows
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, info)| {
+                let number = |key: &str| {
+                    info.find(CFString::new(key))?
+                        .downcast::<CFNumber>()?
+                        .to_i64()
+                };
+                let string = |key: &str| {
+                    info.find(CFString::new(key))?
+                        .downcast::<CFString>()
+                        .map(|s| s.to_string())
+                };
+                if number("kCGWindowLayer")? != 0
+                    || number("kCGWindowOwnerPID")? == i64::from(std::process::id())
+                {
+                    return None;
+                }
+                let rect = CGRect::from_dict_representation(
+                    &info
+                        .find(CFString::new("kCGWindowBounds"))?
+                        .downcast::<CFDictionary>()?,
+                )?;
+                if rect.size.width < 2.0 || rect.size.height < 2.0 {
+                    return None;
+                }
+                let process_name = string("kCGWindowOwnerName")?;
+                Some(WindowCandidate {
+                    id: number("kCGWindowNumber")? as u64,
+                    title: string("kCGWindowName")
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| process_name.clone()),
+                    process_name,
+                    logical_bounds: LogicalRect::new(
+                        rect.origin.x,
+                        rect.origin.y,
+                        rect.size.width,
+                        rect.size.height,
+                    ),
+                    z_order: idx as i32,
+                })
+            })
+            .collect())
     }
 
     fn capture_logical_region(&self, region: LogicalRect) -> PlatformResult<RgbaImage> {
@@ -185,8 +242,18 @@ impl PlatformBackend for MacOsBackend {
         None
     }
 
-    fn capture_window_frame(&self, _window_id: u64) -> PlatformResult<Option<RgbaImage>> {
-        Ok(None)
+    fn capture_window_frame(&self, window_id: u64) -> PlatformResult<Option<RgbaImage>> {
+        use core_graphics::{geometry::CGRect, window as cg};
+        extern "C" {
+            static CGRectNull: CGRect;
+        }
+        Ok(cg::create_image(
+            unsafe { CGRectNull },
+            cg::kCGWindowListOptionIncludingWindow,
+            window_id as u32,
+            cg::kCGWindowImageBoundsIgnoreFraming | cg::kCGWindowImageShouldBeOpaque,
+        )
+        .map(|image| window_pixels(&image)))
     }
 
     fn send_mouse_scroll(

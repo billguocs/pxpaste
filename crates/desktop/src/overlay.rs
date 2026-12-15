@@ -78,6 +78,7 @@ pub enum OverlayMessage {
     RightClicked,
     DoubleClicked { logical: PointF64 },
     SelectTool(OverlayTool),
+    PickColor,
     SelectColor(usize),
     StepNumberChanged(String),
     ToolSizeChanged(String),
@@ -135,6 +136,8 @@ pub struct OverlayViewState {
 
     // Annotation tools & history
     pub active_tool: OverlayTool,
+    pub picking: bool,
+    pub sampled: Option<RgbaColor>,
     pub active_color_idx: usize,
     pub tool_size: crate::tool_size::ToolSize,
     pub step_counter: u32,
@@ -202,6 +205,8 @@ impl OverlayViewState {
             color_as_rgb: false,
             copied_color_feedback: None,
             active_tool: OverlayTool::Select,
+            picking: false,
+            sampled: None,
             active_color_idx: 0,
             tool_size: crate::tool_size::ToolSize::default(),
             step_counter: 1,
@@ -218,7 +223,8 @@ impl OverlayViewState {
     }
 
     pub fn active_color(&self) -> RgbaColor {
-        PALETTE[self.active_color_idx % PALETTE.len()]
+        self.sampled
+            .unwrap_or(PALETTE[self.active_color_idx % PALETTE.len()])
     }
 
     pub fn sync_draft_size(&mut self) {
@@ -284,6 +290,14 @@ impl OverlayViewState {
             .or_else(|| self.monitors.first())
             .map(|m| m.monitor.scale_factor)
             .unwrap_or(1.0)
+    }
+
+    pub fn pick_color(&mut self, p: PointF64) {
+        if let Some(c) = sample_pixel_at_logical_point(&self.session.snapshots, p) {
+            self.sampled = Some(RgbaColor::rgb(c.r, c.g, c.b));
+            self.sync_edit();
+        }
+        self.picking = false;
     }
 
     pub fn sampled_color_string(&self) -> Option<String> {
@@ -440,7 +454,7 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
                 canvas_state.last_click_pos = Some(pos);
 
                 let pt = self.state.local_to_logical(pos, bounds);
-                if is_double && self.state.edit.is_none() {
+                if is_double && !self.state.picking && self.state.edit.is_none() {
                     return Some(
                         canvas::Action::publish(OverlayMessage::DoubleClicked { logical: pt })
                             .and_capture(),
@@ -457,6 +471,7 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
             mouse::Event::CursorMoved { .. } => {
                 // Skip redundant redraws when selection is locked and user is just moving toward the toolbar.
                 if self.state.selection.is_some()
+                    && !self.state.picking
                     && self.state.drag_mode == DragMode::None
                     && !(self.state.active_tool == OverlayTool::Polygon
                         && !self.state.polygon_closed
@@ -779,7 +794,8 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
         }
 
         // Pixel magnifier & color picker when selecting / resizing / hovering before lock
-        let show_magnifier = self.state.selection.is_none()
+        let show_magnifier = self.state.picking
+            || self.state.selection.is_none()
             || matches!(
                 self.state.drag_mode,
                 DragMode::CreatingSelection | DragMode::ResizingSelection(_)
@@ -819,6 +835,9 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
+        if self.state.picking {
+            return mouse::Interaction::Crosshair;
+        }
         if let (Some(sel), Some(pos)) = (self.state.selection, cursor.position_in(bounds)) {
             if let Some(edit) = &self.state.edit {
                 use crate::overlay_edit::Grip;
@@ -895,12 +914,35 @@ pub fn view_overlay(state: &OverlayViewState) -> Element<'_, OverlayMessage> {
                 }
             }
 
-            layers.push(pin(opaque(toolbar)).x(left).y(top).into());
+            if !state.picking {
+                let record = tool_button(
+                    if state.is_en() {
+                        "● Record"
+                    } else {
+                        "● 录屏"
+                    },
+                    false,
+                    true,
+                    OverlayMessage::ActionRecord,
+                );
+                let rx = (local_sel.x + local_sel.width - 94.0)
+                    .clamp(4.0, (state.viewport_size.width - 96.0).max(4.0));
+                let mut ry = if local_sel.y >= 38.0 {
+                    local_sel.y - 36.0
+                } else {
+                    local_sel.y + 4.0
+                };
+                if ry + 30.0 > top && ry < top + tb_h {
+                    ry = (top - 38.0).max(0.0);
+                }
+                layers.push(pin(opaque(record)).x(rx).y(ry).into());
+                layers.push(pin(opaque(toolbar)).x(left).y(top).into());
+            }
         }
     }
 
     // Layer 2: Inline IME-capable text input when placing Text annotation or Watermark
-    if let Some(ref prompt) = state.inline_prompt {
+    if let Some(prompt) = state.inline_prompt.as_ref().filter(|_| !state.picking) {
         let is_en = state.is_en();
         let placeholder = if prompt.is_watermark {
             if is_en {
@@ -1027,7 +1069,7 @@ fn build_floating_toolbar(state: &OverlayViewState) -> Element<'_, OverlayMessag
         );
     } else {
         for (idx, col) in PALETTE.iter().enumerate() {
-            let is_active = idx == state.active_color_idx;
+            let is_active = *col == state.active_color();
             let fill = rgba_to_iced(*col, 1.0);
             let swatch = button(Space::new().width(14).height(14))
                 .padding(0)
@@ -1046,6 +1088,25 @@ fn build_floating_toolbar(state: &OverlayViewState) -> Element<'_, OverlayMessag
                     ..Default::default()
                 });
             bottom_row = bottom_row.push(swatch);
+        }
+        bottom_row = bottom_row.push(tool_button(
+            if en { "Pick" } else { "取色" },
+            false,
+            false,
+            OverlayMessage::PickColor,
+        ));
+        if let Some(c) = state.sampled {
+            bottom_row = bottom_row.push(container(Space::new().width(16).height(16)).style(
+                move |_| container::Style {
+                    background: Some(Background::Color(rgba_to_iced(c, 1.0))),
+                    border: Border {
+                        color: Color::WHITE,
+                        width: 1.0,
+                        radius: 8.0.into(),
+                    },
+                    ..Default::default()
+                },
+            ));
         }
     }
     if let Some(value) = state.edit.as_ref().and_then(|e| e.number_input.as_deref()) {

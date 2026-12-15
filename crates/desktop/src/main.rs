@@ -141,6 +141,7 @@ fn parse_startup_options(args: &[String]) -> StartupOptions {
 enum WindowKind {
     Overlay(Box<OverlayViewState>),
     Pin(Box<PinViewState>),
+    RecordingBar(Instant),
     Dock,
     Dashboard(Box<DashboardState>),
     Longshot(Box<LongshotViewState>),
@@ -221,6 +222,8 @@ enum Message {
 
     // Recorder
     StartRecordingRegion(LogicalRect),
+    RecordingTick,
+    DragRecordingBar(window::Id),
     StopRecordingNow,
     OpenRecorderWith(RecordingSummary),
     Recorder(window::Id, RecorderMessage),
@@ -348,6 +351,7 @@ impl DesktopApp {
         match self.windows.get(&window_id) {
             Some(WindowKind::Overlay(_)) => tr(&lang, "PxPaste 截图", "PxPaste Capture").into(),
             Some(WindowKind::Pin(_)) => tr(&lang, "PxPaste 贴图", "PxPaste Pin").into(),
+            Some(WindowKind::RecordingBar(_)) => "PxPaste REC".into(),
             Some(WindowKind::Dock) => tr(&lang, "PxPaste 悬浮栏", "PxPaste Dock").into(),
             Some(WindowKind::Dashboard(_)) => "PxPaste".into(),
             Some(WindowKind::Longshot(_)) => {
@@ -442,6 +446,9 @@ impl DesktopApp {
         }
 
         // Recorder playback timer
+        if self.recording_bar_id().is_some() {
+            subs.push(time::every(Duration::from_millis(250)).map(|_| Message::RecordingTick));
+        }
         let rec_playing = self
             .recorder_window_id
             .and_then(|id| self.windows.get(&id))
@@ -651,6 +658,112 @@ impl DesktopApp {
         })
         .discard();
         Task::batch([iced_task, native_task])
+    }
+
+    fn recording_bar_id(&self) -> Option<window::Id> {
+        self.windows
+            .iter()
+            .find_map(|(id, w)| matches!(w, WindowKind::RecordingBar(_)).then_some(*id))
+    }
+
+    fn begin_recording(
+        &mut self,
+        source: ops::RecordingSource,
+        region: LogicalRect,
+    ) -> Task<Message> {
+        if let Some(id) = self.recording_bar_id() {
+            return window::gain_focus(id);
+        }
+        if let Err(error) = ops::start_recording(
+            &self.state,
+            source,
+            30,
+            false,
+            false,
+            InputOverlayConfig::default(),
+        ) {
+            warn!(%error,"recording unavailable");
+            if let Some(WindowKind::Dashboard(d)) = self
+                .dashboard_window_id
+                .and_then(|id| self.windows.get_mut(&id))
+            {
+                d.toast = Some(
+                    tr(
+                        &d.settings.language,
+                        "无法开始录屏，请检查录屏权限或刷新窗口列表",
+                        "Check recording permissions or refresh the window list",
+                    )
+                    .into(),
+                );
+            }
+            return Task::none();
+        }
+        let started = Instant::now();
+        let screen = self
+            .state
+            .platform
+            .enumerate_monitors()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| m.logical_bounds)
+            .max_by(|a, b| {
+                let area =
+                    |rect: LogicalRect| rect.intersect(&region).map_or(0.0, |r| r.width * r.height);
+                area(*a).total_cmp(&area(*b))
+            })
+            .unwrap_or(region);
+        let x = (region.right() - 220.0).clamp(screen.x, (screen.right() - 220.0).max(screen.x));
+        let y = if region.y - screen.y >= 52.0 {
+            region.y - 50.0
+        } else if region.right() + 230.0 <= screen.right() {
+            region.y + 6.0
+        } else if screen.bottom() - region.bottom() >= 52.0 {
+            region.bottom() + 6.0
+        } else {
+            screen.y + 8.0
+        };
+        let x = if y >= region.y && y < region.bottom() && region.right() + 230.0 <= screen.right()
+        {
+            region.right() + 6.0
+        } else {
+            x
+        };
+        let (id, open) = window::open(window::Settings {
+            size: Size::new(220.0, 44.0),
+            position: window::Position::Specific(Point::new(
+                x as f32,
+                y.clamp(screen.y, (screen.bottom() - 44.0).max(screen.y)) as f32,
+            )),
+            resizable: false,
+            decorations: false,
+            level: window::Level::AlwaysOnTop,
+            exit_on_close_request: false,
+            #[cfg(windows)]
+            platform_specific: window::settings::PlatformSpecific {
+                skip_taskbar: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        self.windows.insert(id, WindowKind::RecordingBar(started));
+        self.refresh_open_dashboard();
+        #[cfg(windows)]
+        {
+            let state = Arc::clone(&self.state);
+            open.then(move |id| {
+                let state = Arc::clone(&state);
+                window::run(id, move |win| {
+                    if let Ok(handle) = win.window_handle() {
+                        if let RawWindowHandle::Win32(native) = handle.as_raw() {
+                            state.platform.exclude_recording_controls(native.hwnd.get());
+                        }
+                    }
+                })
+                .discard()
+            })
+        }
+        #[cfg(not(windows))]
+        open.discard()
     }
 
     fn open_dock_window(&mut self) -> Task<Message> {
@@ -904,7 +1017,7 @@ impl DesktopApp {
                 WindowKind::Dashboard(d) => d.settings.language = lang.to_string(),
                 WindowKind::Longshot(ls) => ls.language = lang.to_string(),
                 WindowKind::Recorder(r) => r.language = lang.to_string(),
-                WindowKind::Dock => {}
+                WindowKind::RecordingBar(_) | WindowKind::Dock => {}
             }
         }
     }
@@ -986,8 +1099,15 @@ impl DesktopApp {
                 }
                 Task::none()
             }
+            OverlayMessage::PickColor => {
+                if let Some(ov) = self.active_overlay_mut() {
+                    ov.picking = true;
+                }
+                Task::none()
+            }
             OverlayMessage::SelectColor(idx) => {
                 if let Some(ov) = self.active_overlay_mut() {
+                    ov.sampled = None;
                     ov.active_color_idx = idx;
                     ov.sync_edit();
                 }
@@ -1146,6 +1266,10 @@ impl DesktopApp {
                 if let Some(ov) = self.active_overlay_mut() {
                     ov.cursor_local = Some(local);
                     ov.cursor_logical = Some(logical);
+                    if ov.picking {
+                        ov.pick_color(logical);
+                        return Task::none();
+                    }
                     if ov.grab_edit(ov.logical_to_doc_pixel(logical)) {
                         return Task::none();
                     }
@@ -1453,6 +1577,10 @@ impl DesktopApp {
             }
 
             OverlayMessage::RightClicked => {
+                if let Some(ov) = self.active_overlay_mut().filter(|ov| ov.picking) {
+                    ov.picking = false;
+                    return Task::none();
+                }
                 let has_selection = self
                     .active_overlay()
                     .map(|ov| {
@@ -2737,6 +2865,9 @@ impl DesktopApp {
                 delay_seconds: secs,
             }),
             DashboardMessage::ToggleFloatingDock => self.update(Message::ToggleDock),
+            DashboardMessage::RecordWindow(id, bounds) => {
+                self.begin_recording(ops::RecordingSource::Window(id), bounds)
+            }
             DashboardMessage::StopRecording => self.update(Message::StopRecordingNow),
             DashboardMessage::PinLiveWindow(wid, title) => {
                 match ops::pin_live_window(&self.state, wid, title) {
@@ -4261,29 +4392,39 @@ impl DesktopApp {
                     let _ = cancel_capture_session(&self.state);
                     return self.close_overlay_window();
                 }
-                if let Err(error) = ops::start_recording(
-                    &self.state,
-                    region,
-                    30,
-                    false,
-                    false,
-                    InputOverlayConfig::default(),
-                ) {
-                    warn!(%error,"start recording failed");
+                self.begin_recording(ops::RecordingSource::Region(region), region)
+            }
+            Message::DragRecordingBar(id) => window::drag(id),
+            Message::RecordingTick => {
+                let finished = self
+                    .state
+                    .active_recording
+                    .lock()
+                    .as_ref()
+                    .and_then(|r| r.capture_thread.as_ref())
+                    .is_some_and(|t| t.is_finished());
+                if finished {
+                    return self.update(Message::StopRecordingNow);
                 }
-                self.refresh_open_dashboard();
                 Task::none()
             }
-            Message::StopRecordingNow => match ops::stop_recording(&self.state) {
-                Ok(summary) => {
-                    self.refresh_open_dashboard();
-                    self.update(Message::OpenRecorderWith(summary))
-                }
-                Err(e) => {
-                    warn!(error = %e, "stop_recording failed");
-                    Task::none()
-                }
-            },
+            Message::StopRecordingNow => {
+                let close = self.recording_bar_id().map_or_else(Task::none, |id| {
+                    self.windows.remove(&id);
+                    window::close(id)
+                });
+                let next = match ops::stop_recording(&self.state) {
+                    Ok(summary) => {
+                        self.refresh_open_dashboard();
+                        self.update(Message::OpenRecorderWith(summary))
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "stop_recording failed");
+                        Task::none()
+                    }
+                };
+                Task::batch([close, next])
+            }
             Message::OpenRecorderWith(summary) => {
                 let first = ops::get_recording_frame(&self.state, 0, true).ok();
                 let lang = self.state.settings.read().language.clone();
@@ -4516,6 +4657,9 @@ impl DesktopApp {
             }
 
             Message::WindowCloseRequested(win_id) => {
+                if self.recording_bar_id() == Some(win_id) {
+                    return self.update(Message::StopRecordingNow);
+                }
                 self.clear_hovered_pin_if(win_id);
                 let removed = self.windows.remove(&win_id);
                 if self.overlay_window_id == Some(win_id) {
@@ -4549,6 +4693,9 @@ impl DesktopApp {
             }
 
             Message::WindowClosed(win_id) => {
+                if self.recording_bar_id() == Some(win_id) {
+                    return self.update(Message::StopRecordingNow);
+                }
                 if let Some((id, region)) = self.recording_after_close {
                     if id == win_id {
                         self.recording_after_close = None;
@@ -4610,6 +4757,9 @@ impl DesktopApp {
             }
 
             Message::Quit => {
+                if self.recording_bar_id().is_some() {
+                    let _ = ops::stop_recording(&self.state);
+                }
                 self.close_session_pins();
                 iced::exit()
             }
@@ -4701,6 +4851,15 @@ impl DesktopApp {
         key: keyboard::Key,
         modifiers: keyboard::Modifiers,
     ) -> Task<Message> {
+        if matches!(
+            key.as_ref(),
+            keyboard::Key::Named(keyboard::key::Named::Escape)
+        ) {
+            if let Some(ov) = self.active_overlay_mut().filter(|ov| ov.picking) {
+                ov.picking = false;
+                return Task::none();
+            }
+        }
         let inline_open = self
             .active_overlay()
             .map(|ov| ov.inline_prompt.is_some())
@@ -4876,6 +5035,46 @@ impl DesktopApp {
                 view_overlay(ov).map(move |m| Message::Overlay(window_id, m))
             }
             Some(WindowKind::Pin(pv)) => view_pin(pv).map(move |m| Message::Pin(window_id, m)),
+            Some(WindowKind::RecordingBar(start)) => {
+                use iced::widget::{button, mouse_area, row, text};
+                let seconds = start.elapsed().as_secs();
+                let label = format!(
+                    "{:02}:{:02}:{:02}",
+                    seconds / 3600,
+                    seconds / 60 % 60,
+                    seconds % 60
+                );
+                container(
+                    row![
+                        mouse_area(
+                            container(
+                                row![
+                                    text("● REC")
+                                        .size(12)
+                                        .color(iced::Color::from_rgb8(255, 85, 95)),
+                                    text(label).size(14).color(iced::Color::WHITE)
+                                ]
+                                .spacing(8)
+                                .align_y(iced::Alignment::Center)
+                            )
+                            .center_y(40)
+                        )
+                        .on_press(Message::DragRecordingBar(window_id)),
+                        button(text(tr(&lang, "■ 停止", "■ Stop")).size(13))
+                            .style(button::danger)
+                            .on_press(Message::StopRecordingNow),
+                    ]
+                    .spacing(10)
+                    .align_y(iced::Alignment::Center),
+                )
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(iced::Background::Color(iced::Color::from_rgb8(25, 30, 41))),
+                    ..Default::default()
+                })
+                .into()
+            }
             Some(WindowKind::Dock) => {
                 // Borrow `&str` cleanly via `lang`
                 let lang_static = if normalize_language(&lang) == "en-US" {

@@ -11,7 +11,7 @@ use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 use pxpaste_app::ops::DiagnosticsSnapshot;
 use pxpaste_core::ai_tasks::AiTaskKind;
 use pxpaste_core::document::WindowCandidate;
-use pxpaste_core::geometry::RegionHistoryEntry;
+use pxpaste_core::geometry::{LogicalRect, RegionHistoryEntry};
 use pxpaste_core::pin::{HistoryEntry, PinContent, PinGroup, PinItem};
 use pxpaste_core::settings::{AppSettings, ExportFormat};
 use pxpaste_core::storage::HistoryCleanupPlan;
@@ -175,6 +175,7 @@ pub enum DashboardMessage {
     // Tools tab
     DelayedCapture(u8),
     ToggleFloatingDock,
+    RecordWindow(u64, LogicalRect),
     StopRecording,
     PinLiveWindow(u64, String),
     RecordRegion(String),
@@ -2458,23 +2459,26 @@ fn view_tools(st: &DashboardState) -> Element<'_, DashboardMessage> {
     // Live windows
     let mut win_col = column![text(format!(
         "{} ({})",
-        tr(
-            lang,
-            "实时窗口贴图 — 可见窗口",
-            "Live Window Pin — Visible Windows"
-        ),
+        tr(lang, "窗口录制与实时贴图", "Window recording and live pins"),
         st.visible_windows.len()
     ))
     .size(14)
     .style(txt_primary)]
     .spacing(6);
-    for w in st.visible_windows.iter().take(8) {
+    for w in &st.visible_windows {
         win_col = win_col.push(
             row![
                 text(format!("{} ({})", w.title, w.process_name))
+                    .width(Length::Fill)
                     .size(12.5)
                     .style(txt_secondary),
-                Space::new().width(Length::Fill),
+                dash_btn(
+                    tr(lang, "录制窗口", "Record"),
+                    false,
+                    false,
+                    DashboardMessage::RecordWindow(w.id, w.logical_bounds)
+                ),
+                Space::new().width(6),
                 dash_btn(
                     tr(lang, "实时贴图", "Pin Live"),
                     true,

@@ -72,6 +72,107 @@ use crate::{
 pub struct WindowsBackend;
 
 impl WindowsBackend {
+    fn window_pixels(window_id: u64, allow_crop: bool) -> PlatformResult<Option<RgbaImage>> {
+        if window_id == 0 {
+            return Ok(None);
+        }
+        unsafe {
+            let hwnd = HWND(window_id as usize as *mut std::ffi::c_void);
+            if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+                return Ok(None);
+            }
+            let mut rect = RECT::default();
+            let got_dwm = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut rect as *mut RECT as *mut std::ffi::c_void,
+                size_of::<RECT>() as u32,
+            )
+            .is_ok();
+            if !got_dwm && GetWindowRect(hwnd, &mut rect).is_err() {
+                return Ok(None);
+            }
+            let width = (rect.right - rect.left).max(0) as u32;
+            let height = (rect.bottom - rect.top).max(0) as u32;
+            if width == 0 || height == 0 {
+                return Ok(None);
+            }
+
+            let screen_dc = GetDC(HWND::default());
+            if screen_dc.is_invalid() {
+                return Err(PlatformError::CaptureFailed("GetDC(NULL) failed".into()));
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_invalid() {
+                ReleaseDC(HWND::default(), screen_dc);
+                return Err(PlatformError::CaptureFailed(
+                    "CreateCompatibleDC failed".into(),
+                ));
+            }
+
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [Default::default()],
+            };
+
+            let mut bits: *mut std::ffi::c_void = ptr::null_mut();
+            let hbitmap = match CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(bmp) if !bmp.is_invalid() && !bits.is_null() => bmp,
+                _ => {
+                    let _ = DeleteDC(mem_dc);
+                    ReleaseDC(HWND::default(), screen_dc);
+                    return Err(PlatformError::CaptureFailed(
+                        "CreateDIBSection failed".into(),
+                    ));
+                }
+            };
+
+            let old_obj = SelectObject(mem_dc, hbitmap);
+            // PW_RENDERFULLCONTENT (2) captures DirectComposition / DWM / Chromium windows without
+            // sending legacy WM_PAINT/WM_PRINT messages that make Win32 windows flicker.
+            let printed = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(2)).as_bool();
+
+            let pixel_count = (width as usize) * (height as usize);
+            let mut rgba = vec![0u8; pixel_count * 4];
+            if printed {
+                let _ = GdiFlush();
+                let src = std::slice::from_raw_parts(bits as *const u8, pixel_count * 4);
+                for i in (0..src.len()).step_by(4) {
+                    rgba[i] = src[i + 2];
+                    rgba[i + 1] = src[i + 1];
+                    rgba[i + 2] = src[i];
+                    rgba[i + 3] = 255;
+                }
+            }
+
+            SelectObject(mem_dc, old_obj);
+            let _ = DeleteObject(hbitmap);
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(HWND::default(), screen_dc);
+
+            if printed && (!allow_crop || !is_image_completely_black(&rgba)) {
+                Ok(Some(RgbaImage::new(width, height, rgba)))
+            } else if !allow_crop {
+                Ok(None)
+            } else {
+                // Fallback to desktop GDI crop at exact window bounds (avoids transient black DWM frames)
+                capture_rect_gdi(rect.left, rect.top, width, height).map(Some)
+            }
+        }
+    }
+
     pub fn new() -> Self {
         static INIT_DPI: std::sync::Once = std::sync::Once::new();
         INIT_DPI.call_once(|| unsafe {
@@ -747,102 +848,21 @@ impl PlatformBackend for WindowsBackend {
         }
     }
 
-    fn capture_window_frame(&self, window_id: u64) -> PlatformResult<Option<RgbaImage>> {
-        if window_id == 0 {
-            return Ok(None);
-        }
+    fn capture_window_frame(&self, id: u64) -> PlatformResult<Option<RgbaImage>> {
+        Self::window_pixels(id, true)
+    }
+    fn record_window_frame(&self, id: u64) -> PlatformResult<Option<RgbaImage>> {
+        Self::window_pixels(id, false)
+    }
+    fn exclude_recording_controls(&self, handle: isize) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+        };
         unsafe {
-            let hwnd = HWND(window_id as usize as *mut std::ffi::c_void);
-            if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
-                return Ok(None);
-            }
-            let mut rect = RECT::default();
-            let got_dwm = DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_EXTENDED_FRAME_BOUNDS,
-                &mut rect as *mut RECT as *mut std::ffi::c_void,
-                size_of::<RECT>() as u32,
-            )
-            .is_ok();
-            if !got_dwm && GetWindowRect(hwnd, &mut rect).is_err() {
-                return Ok(None);
-            }
-            let width = (rect.right - rect.left).max(0) as u32;
-            let height = (rect.bottom - rect.top).max(0) as u32;
-            if width == 0 || height == 0 {
-                return Ok(None);
-            }
-
-            let screen_dc = GetDC(HWND::default());
-            if screen_dc.is_invalid() {
-                return Err(PlatformError::CaptureFailed("GetDC(NULL) failed".into()));
-            }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc.is_invalid() {
-                ReleaseDC(HWND::default(), screen_dc);
-                return Err(PlatformError::CaptureFailed(
-                    "CreateCompatibleDC failed".into(),
-                ));
-            }
-
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width as i32,
-                    biHeight: -(height as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                },
-                bmiColors: [Default::default()],
-            };
-
-            let mut bits: *mut std::ffi::c_void = ptr::null_mut();
-            let hbitmap = match CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-                Ok(bmp) if !bmp.is_invalid() && !bits.is_null() => bmp,
-                _ => {
-                    let _ = DeleteDC(mem_dc);
-                    ReleaseDC(HWND::default(), screen_dc);
-                    return Err(PlatformError::CaptureFailed(
-                        "CreateDIBSection failed".into(),
-                    ));
-                }
-            };
-
-            let old_obj = SelectObject(mem_dc, hbitmap);
-            // PW_RENDERFULLCONTENT (2) captures DirectComposition / DWM / Chromium windows without
-            // sending legacy WM_PAINT/WM_PRINT messages that make Win32 windows flicker.
-            let printed = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(2)).as_bool();
-
-            let pixel_count = (width as usize) * (height as usize);
-            let mut rgba = vec![0u8; pixel_count * 4];
-            if printed {
-                let _ = GdiFlush();
-                let src = std::slice::from_raw_parts(bits as *const u8, pixel_count * 4);
-                for i in (0..src.len()).step_by(4) {
-                    rgba[i] = src[i + 2];
-                    rgba[i + 1] = src[i + 1];
-                    rgba[i + 2] = src[i];
-                    rgba[i + 3] = 255;
-                }
-            }
-
-            SelectObject(mem_dc, old_obj);
-            let _ = DeleteObject(hbitmap);
-            let _ = DeleteDC(mem_dc);
-            ReleaseDC(HWND::default(), screen_dc);
-
-            if printed && !is_image_completely_black(&rgba) {
-                Ok(Some(RgbaImage::new(width, height, rgba)))
-            } else {
-                // Fallback to desktop GDI crop at exact window bounds (avoids transient black DWM frames)
-                capture_rect_gdi(rect.left, rect.top, width, height).map(Some)
-            }
+            let _ = SetWindowDisplayAffinity(
+                HWND(handle as *mut std::ffi::c_void),
+                WDA_EXCLUDEFROMCAPTURE,
+            );
         }
     }
 

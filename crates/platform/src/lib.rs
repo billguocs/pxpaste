@@ -111,6 +111,10 @@ pub trait PlatformBackend: Send + Sync {
     /// M4: Captures a live frame of a specific OS window handle (even if partially occluded).
     /// Returns `Ok(None)` when the source window has been closed or destroyed.
     fn capture_window_frame(&self, window_id: u64) -> PlatformResult<Option<RgbaImage>>;
+    fn record_window_frame(&self, id: u64) -> PlatformResult<Option<RgbaImage>> {
+        self.capture_window_frame(id)
+    }
+    fn exclude_recording_controls(&self, _handle: isize) {}
 
     /// Resolves the window under a logical point before opening the long screenshot panel.
     fn mouse_scroll_target(&self, _logical_x: f64, _logical_y: f64) -> Option<u64> {
