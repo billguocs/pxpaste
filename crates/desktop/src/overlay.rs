@@ -578,11 +578,11 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
                 if let Some(edit) = &self.state.edit {
                     let r = edit.bounds();
                     let sx =
-                        local_sel.width / (sel.width * self.state.anchor_scale()).max(1.0) as f32;
+                        sel_local.width / (sel.width * self.state.anchor_scale()).max(1.0) as f32;
                     let sy =
-                        local_sel.height / (sel.height * self.state.anchor_scale()).max(1.0) as f32;
-                    let x = local_sel.x + r.x as f32 * sx;
-                    let y = local_sel.y + r.y as f32 * sy;
+                        sel_local.height / (sel.height * self.state.anchor_scale()).max(1.0) as f32;
+                    let x = sel_local.x + r.x as f32 * sx;
+                    let y = sel_local.y + r.y as f32 * sy;
                     for cx in [x - 3.0, x + r.width as f32 * sx + 3.0] {
                         for cy in [y - 3.0, y + r.height as f32 * sy + 3.0] {
                             ui.fill_rectangle(
