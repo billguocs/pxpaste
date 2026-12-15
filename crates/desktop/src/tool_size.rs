@@ -2,7 +2,7 @@ use iced::mouse::ScrollDelta;
 
 use crate::overlay::OverlayTool;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ToolSize {
     pub stroke: f64,
     pub text: f64,

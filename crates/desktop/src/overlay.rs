@@ -78,6 +78,7 @@ pub enum OverlayMessage {
     DoubleClicked { logical: PointF64 },
     SelectTool(OverlayTool),
     SelectColor(usize),
+    StepNumberChanged(String),
     ToolSizeChanged(String),
     ToolSizeSubmitted,
     ToolSizeScrolled(mouse::ScrollDelta),
@@ -137,6 +138,7 @@ pub struct OverlayViewState {
     pub tool_size: crate::tool_size::ToolSize,
     pub step_counter: u32,
     pub annotations: AnnotationHistory,
+    pub edit: Option<crate::overlay_edit::Edit>,
     pub draft_annotation: Option<AnnotationObject>,
     pub inline_prompt: Option<InlinePrompt>,
 
@@ -203,6 +205,7 @@ impl OverlayViewState {
             tool_size: crate::tool_size::ToolSize::default(),
             step_counter: 1,
             annotations: AnnotationHistory::default(),
+            edit: None,
             draft_annotation: None,
             inline_prompt: None,
             first_frame_reported: AtomicBool::new(false),
@@ -327,6 +330,7 @@ impl OverlayViewState {
         self.drag_mode = DragMode::None;
         self.drag_anchor = None;
         self.drag_initial_selection = None;
+        self.edit = None;
         self.annotations = AnnotationHistory::default();
         self.draft_annotation = None;
         self.inline_prompt = None;
@@ -554,6 +558,11 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
             // Render committed + draft annotations clipped inside locked selection
             if let Some(sel) = self.state.selection {
                 let mut combined = self.state.annotations.objects().to_vec();
+                if let Some(edit) = &self.state.edit {
+                    if let Some(obj) = combined.iter_mut().find(|o| o.id == edit.object.id) {
+                        obj.clone_from(&edit.object);
+                    }
+                }
                 if let Some(ref draft) = self.state.draft_annotation {
                     combined.push(draft.clone());
                 }
@@ -566,6 +575,29 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
                     sel_local,
                     &combined,
                 );
+                if let Some(edit) = &self.state.edit {
+                    let r = edit.bounds();
+                    let sx =
+                        local_sel.width / (sel.width * self.state.anchor_scale()).max(1.0) as f32;
+                    let sy =
+                        local_sel.height / (sel.height * self.state.anchor_scale()).max(1.0) as f32;
+                    let x = local_sel.x + r.x as f32 * sx;
+                    let y = local_sel.y + r.y as f32 * sy;
+                    for cx in [x - 3.0, x + r.width as f32 * sx + 3.0] {
+                        for cy in [y - 3.0, y + r.height as f32 * sy + 3.0] {
+                            ui.fill_rectangle(
+                                Point::new(cx - 3.0, cy - 3.0),
+                                Size::new(6.0, 6.0),
+                                Color::WHITE,
+                            );
+                            ui.fill_rectangle(
+                                Point::new(cx - 2.0, cy - 2.0),
+                                Size::new(4.0, 4.0),
+                                Color::from_rgb8(2, 132, 199),
+                            );
+                        }
+                    }
+                }
             }
 
             // Extra multi-rect highlights
@@ -956,28 +988,65 @@ fn build_floating_toolbar(state: &OverlayViewState) -> Element<'_, OverlayMessag
 
     // Annotation options: colors, stroke width, undo and redo.
     let mut bottom_row = row![].spacing(5).align_y(Alignment::Center);
-    for (idx, col) in PALETTE.iter().enumerate() {
-        let is_active = idx == state.active_color_idx;
-        let fill = rgba_to_iced(*col, 1.0);
-        let swatch = button(Space::new().width(14).height(14))
-            .padding(0)
-            .on_press(OverlayMessage::SelectColor(idx))
-            .style(move |_theme, _status| button::Style {
-                background: Some(Background::Color(fill)),
-                border: Border {
-                    color: if is_active {
-                        Color::from_rgb8(56, 189, 248)
-                    } else {
-                        Color::from_rgba8(255, 255, 255, 0.35)
-                    },
-                    width: if is_active { 2.2 } else { 1.0 },
-                    radius: 7.0.into(),
-                },
-                ..Default::default()
-            });
-        bottom_row = bottom_row.push(swatch);
+    if state.edit.is_some() && state.inline_prompt.is_none() {
+        bottom_row = bottom_row
+            .push(tool_button(
+                if en { "Done" } else { "完成" },
+                false,
+                true,
+                OverlayMessage::InlineTextSubmit,
+            ))
+            .push(tool_button(
+                if en { "Cancel" } else { "取消" },
+                false,
+                false,
+                OverlayMessage::InlineTextCancel,
+            ));
     }
-
+    if state.edit.is_some() && matches!(state.active_tool, OverlayTool::Mosaic | OverlayTool::Blur)
+    {
+        bottom_row = bottom_row.push(
+            text(match (state.active_tool, en) {
+                (OverlayTool::Mosaic, true) => "Block size",
+                (OverlayTool::Mosaic, false) => "色块大小",
+                (_, true) => "Blur radius",
+                _ => "模糊半径",
+            })
+            .size(12),
+        );
+    } else {
+        for (idx, col) in PALETTE.iter().enumerate() {
+            let is_active = idx == state.active_color_idx;
+            let fill = rgba_to_iced(*col, 1.0);
+            let swatch = button(Space::new().width(14).height(14))
+                .padding(0)
+                .on_press(OverlayMessage::SelectColor(idx))
+                .style(move |_theme, _status| button::Style {
+                    background: Some(Background::Color(fill)),
+                    border: Border {
+                        color: if is_active {
+                            Color::from_rgb8(56, 189, 248)
+                        } else {
+                            Color::from_rgba8(255, 255, 255, 0.35)
+                        },
+                        width: if is_active { 2.2 } else { 1.0 },
+                        radius: 7.0.into(),
+                    },
+                    ..Default::default()
+                });
+            bottom_row = bottom_row.push(swatch);
+        }
+    }
+    if let Some(value) = state.edit.as_ref().and_then(|e| e.number_input.as_deref()) {
+        bottom_row = bottom_row.push(text("#").size(12)).push(
+            text_input("", value)
+                .on_input(OverlayMessage::StepNumberChanged)
+                .on_submit(OverlayMessage::InlineTextSubmit)
+                .size(12)
+                .padding([3, 5])
+                .width(48),
+        );
+    }
     bottom_row = bottom_row.push(Space::new().width(6));
     bottom_row = bottom_row.push(
         mouse_area(
@@ -1004,7 +1073,7 @@ fn build_floating_toolbar(state: &OverlayViewState) -> Element<'_, OverlayMessag
     let undo_btn = button(text(if en { "Undo" } else { "撤销" }).size(12))
         .padding([4, 8])
         .style(toolbar_btn_style(false, false, false));
-    let undo_btn = if state.annotations.can_undo() {
+    let undo_btn = if state.annotations.can_undo() || state.edit_changed() {
         undo_btn.on_press(OverlayMessage::Undo)
     } else {
         undo_btn

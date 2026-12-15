@@ -8,6 +8,7 @@ mod longshot;
 mod onboarding;
 mod overlay;
 mod overlay_draw;
+mod overlay_edit;
 mod pins;
 mod recorder;
 #[cfg(target_os = "windows")]
@@ -913,6 +914,9 @@ impl DesktopApp {
         if self.committing {
             return Task::none();
         }
+        if let Some(ov) = self.active_overlay_mut() {
+            ov.finish_edit(true);
+        }
         let Some((selection, start_point, shape, annotations)) =
             self.active_overlay().and_then(|ov| {
                 let sel = ov.effective_selection_bounds()?;
@@ -968,6 +972,7 @@ impl DesktopApp {
         match ev {
             OverlayMessage::SelectTool(tool) => {
                 if let Some(ov) = self.active_overlay_mut() {
+                    ov.finish_edit(true);
                     ov.active_tool = tool;
                     ov.tool_size.refresh_input(tool);
                     ov.inline_prompt = None;
@@ -981,6 +986,13 @@ impl DesktopApp {
             OverlayMessage::SelectColor(idx) => {
                 if let Some(ov) = self.active_overlay_mut() {
                     ov.active_color_idx = idx;
+                    ov.sync_edit();
+                }
+                Task::none()
+            }
+            OverlayMessage::StepNumberChanged(value) => {
+                if let Some(edit) = self.active_overlay_mut().and_then(|ov| ov.edit.as_mut()) {
+                    edit.set_number(value);
                 }
                 Task::none()
             }
@@ -988,6 +1000,7 @@ impl DesktopApp {
                 if let Some(ov) = self.active_overlay_mut() {
                     ov.tool_size.edit(ov.active_tool, input);
                     ov.sync_draft_size();
+                    ov.sync_edit();
                 }
                 Task::none()
             }
@@ -1001,11 +1014,13 @@ impl DesktopApp {
                 if let Some(ov) = self.active_overlay_mut() {
                     ov.tool_size.scroll(ov.active_tool, delta);
                     ov.sync_draft_size();
+                    ov.sync_edit();
                 }
                 Task::none()
             }
             OverlayMessage::OpenWatermarkPrompt => {
                 if let Some(ov) = self.active_overlay_mut() {
+                    ov.finish_edit(true);
                     ov.active_tool = OverlayTool::Text;
                     ov.tool_size.refresh_input(OverlayTool::Text);
                     let center = Point::new(
@@ -1026,12 +1041,17 @@ impl DesktopApp {
                 if let Some(ov) = self.active_overlay_mut() {
                     if let Some(ref mut p) = ov.inline_prompt {
                         p.value = val;
+                        ov.sync_edit();
                     }
                 }
                 Task::none()
             }
             OverlayMessage::InlineTextSubmit => {
                 if let Some(ov) = self.active_overlay_mut() {
+                    if ov.edit.is_some() {
+                        ov.finish_edit(true);
+                        return Task::none();
+                    }
                     if let Some(prompt) = ov.inline_prompt.take() {
                         let trimmed = prompt.value.trim().to_string();
                         if !trimmed.is_empty() {
@@ -1070,18 +1090,21 @@ impl DesktopApp {
             }
             OverlayMessage::InlineTextCancel => {
                 if let Some(ov) = self.active_overlay_mut() {
+                    ov.finish_edit(false);
                     ov.inline_prompt = None;
                 }
                 Task::none()
             }
             OverlayMessage::Undo => {
                 if let Some(ov) = self.active_overlay_mut() {
+                    ov.finish_edit(true);
                     ov.annotations.undo();
                 }
                 Task::none()
             }
             OverlayMessage::Redo => {
                 if let Some(ov) = self.active_overlay_mut() {
+                    ov.finish_edit(false);
                     ov.annotations.redo();
                 }
                 Task::none()
@@ -1120,6 +1143,8 @@ impl DesktopApp {
                 if let Some(ov) = self.active_overlay_mut() {
                     ov.cursor_local = Some(local);
                     ov.cursor_logical = Some(logical);
+                    ov.finish_edit(true);
+                    ov.inline_prompt = None;
                     ov.drag_anchor = Some(logical);
 
                     if ov.active_tool == OverlayTool::Polygon {
@@ -1152,13 +1177,20 @@ impl DesktopApp {
                         }
 
                         if sel.contains_point(logical) {
+                            let doc_pt = ov.logical_to_doc_pixel(logical);
+                            if ov.begin_edit(local, doc_pt) {
+                                return if ov.inline_prompt.is_some() {
+                                    operation::focus(inline_input_id())
+                                } else {
+                                    Task::none()
+                                };
+                            }
                             if ov.active_tool == OverlayTool::Select {
                                 ov.drag_mode = DragMode::MovingSelection;
                                 ov.drag_initial_selection = Some(sel);
                                 return Task::none();
                             }
 
-                            let doc_pt = ov.logical_to_doc_pixel(logical);
                             if ov.active_tool == OverlayTool::Step {
                                 let num = ov.step_counter;
                                 ov.step_counter += 1;
@@ -1420,7 +1452,8 @@ impl DesktopApp {
                     .unwrap_or(false);
                 if has_selection {
                     if let Some(ov) = self.active_overlay_mut() {
-                        if ov.inline_prompt.is_some() {
+                        if ov.edit.is_some() || ov.inline_prompt.is_some() {
+                            ov.finish_edit(false);
                             ov.inline_prompt = None;
                         } else {
                             ov.clear_selection();
@@ -4592,12 +4625,24 @@ impl DesktopApp {
             .active_overlay()
             .map(|ov| ov.inline_prompt.is_some())
             .unwrap_or(false);
+        if matches!(
+            key.as_ref(),
+            keyboard::Key::Named(keyboard::key::Named::Escape)
+        ) {
+            if let Some(ov) = self.active_overlay_mut() {
+                if ov.edit.is_some() {
+                    ov.finish_edit(false);
+                    return Task::none();
+                }
+            }
+        }
         if inline_open {
             if matches!(
                 key.as_ref(),
                 keyboard::Key::Named(keyboard::key::Named::Escape)
             ) {
                 if let Some(ov) = self.active_overlay_mut() {
+                    ov.finish_edit(false);
                     ov.inline_prompt = None;
                 }
             }
@@ -4722,8 +4767,10 @@ impl DesktopApp {
             {
                 if let Some(ov) = self.active_overlay_mut() {
                     if modifiers.shift() {
+                        ov.finish_edit(false);
                         ov.annotations.redo();
                     } else {
+                        ov.finish_edit(true);
                         ov.annotations.undo();
                     }
                 }
@@ -4733,6 +4780,7 @@ impl DesktopApp {
                 if modifiers.command() =>
             {
                 if let Some(ov) = self.active_overlay_mut() {
+                    ov.finish_edit(false);
                     ov.annotations.redo();
                 }
                 Task::none()
