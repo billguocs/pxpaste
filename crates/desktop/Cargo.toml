@@ -15,6 +15,7 @@ pxpaste-core = { path = "../core" }
 pxpaste-media = { path = "../media" }
 pxpaste-platform = { path = "../platform" }
 iced = { version = "0.14", default-features = false, features = ["advanced", "wgpu", "tiny-skia", "crisp", "canvas", "image-without-codecs", "tokio"] }
+iced_runtime = "0.14"
 tray-icon = "0.21"
 global-hotkey = "0.7"
 rfd = "0.15"
@@ -33,5 +34,4 @@ winresource = "0.1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
 
 [dev-dependencies]
-iced_runtime = "0.14"
 iced_tiny_skia = { version = "0.14", default-features = false, features = ["geometry"] }
