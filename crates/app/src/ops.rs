@@ -23,8 +23,8 @@ use pxpaste_media::pdf::{
 };
 use pxpaste_media::recorder::{
     composite_recording_overlays, export_recording_gif, export_recording_mp4,
-    export_recording_webp, InputOverlayConfig, InputOverlayEvent, RecordedFrame,
-    RecordingSegmentManifest, RecordingSegmentStore, TrimRange,
+    export_recording_webp, InputOverlayConfig, InputOverlayEvent, RecordingSegmentManifest,
+    RecordingSegmentStore, TrimRange,
 };
 use pxpaste_media::stitch::{LongScreenshotStitcher, StitchDirection, StitchUpdate};
 use pxpaste_media::{generate_encoding_preview, save_image_to_path, ExportOptions};
@@ -56,6 +56,7 @@ pub struct RecordingSummary {
     pub height: u32,
     pub fps: u32,
     pub frame_count: usize,
+    pub timestamps: Vec<u64>,
     pub duration_ms: u64,
     pub has_audio: bool,
     pub input_event_count: usize,
@@ -1131,7 +1132,9 @@ pub fn start_recording(
     }
 
     let target_fps = fps.clamp(5, 30);
-    let session_id = format!("rec-{}", Uuid::new_v4());
+    let session_id = chrono::Local::now()
+        .format("rec-%Y%m%d-%H%M%S-%3f")
+        .to_string();
     let first = state
         .platform
         .capture_logical_region(region)
@@ -1150,12 +1153,11 @@ pub fn start_recording(
         )
         .map_err(|e| e.to_string())?,
     ));
-    let _ = store.lock().push_frame(0, &first);
-
-    let frames = Arc::new(Mutex::new(vec![RecordedFrame {
-        timestamp_ms: 0,
-        image: first,
-    }]));
+    store
+        .lock()
+        .push_frame(0, &first)
+        .map_err(|e| e.to_string())?;
+    drop(first);
     let input_events = Arc::new(Mutex::new(Vec::<InputOverlayEvent>::new()));
     let stop_flag = Arc::new(AtomicBool::new(false));
 
@@ -1173,15 +1175,16 @@ pub fn start_recording(
     }
 
     let stop_clone = stop_flag.clone();
-    let frames_clone = frames.clone();
     let store_clone = store.clone();
-    let interval = Duration::from_millis((1000 / target_fps.max(1)) as u64);
+    let interval = Duration::from_secs_f64(1.0 / target_fps as f64);
 
     let capture_thread = std::thread::spawn(move || {
         let backend = create_platform_backend();
         let started = Instant::now();
+        let mut deadline = started + interval;
         while !stop_clone.load(Ordering::Relaxed) {
-            std::thread::sleep(interval);
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            deadline += interval;
             if stop_clone.load(Ordering::Relaxed) {
                 break;
             }
@@ -1191,10 +1194,9 @@ pub fn start_recording(
                 if !keep_going {
                     break;
                 }
-                frames_clone.lock().push(RecordedFrame {
-                    timestamp_ms: ts,
-                    image: img,
-                });
+            }
+            if deadline < Instant::now() {
+                deadline = Instant::now();
             }
         }
     });
@@ -1205,7 +1207,6 @@ pub fn start_recording(
         stop_flag,
         input_cfg,
         input_events,
-        frames,
         store,
         capture_thread: Some(capture_thread),
         #[cfg(target_os = "windows")]
@@ -1244,20 +1245,17 @@ pub fn stop_recording(state: &AppState) -> Result<RecordingSummary, String> {
     }
 
     let _ = rec.store.lock().mark_completed();
-    let frames = rec.frames.lock().clone();
+    let manifest = rec.store.lock().manifest().clone();
     let input_events = rec.input_events.lock().clone();
-    let (width, height) = frames
-        .first()
-        .map(|f| (f.image.width, f.image.height))
-        .unwrap_or((1, 1));
-    let duration_ms = frames.last().map(|f| f.timestamp_ms).unwrap_or(0);
-
+    let (width, height) = (manifest.width, manifest.height);
+    let duration_ms = manifest.frame_files.last().map_or(0, |f| f.0);
     let summary = RecordingSummary {
         session_id: rec.session_id.clone(),
         width,
         height,
         fps: rec.fps,
-        frame_count: frames.len(),
+        frame_count: manifest.frame_files.len(),
+        timestamps: manifest.frame_files.iter().map(|f| f.0).collect(),
         duration_ms,
         has_audio: audio_wav_path.is_some(),
         input_event_count: input_events.len(),
@@ -1269,7 +1267,7 @@ pub fn stop_recording(state: &AppState) -> Result<RecordingSummary, String> {
         width,
         height,
         fps: rec.fps,
-        frames,
+        manifest,
         audio_wav_path,
         input_events,
         input_cfg: rec.input_cfg,
@@ -1287,20 +1285,24 @@ pub fn get_recording_frame(
     let rec = guard
         .as_ref()
         .ok_or_else(|| "no completed recording loaded".to_string())?;
-    let frame = rec
-        .frames
-        .get(index.min(rec.frames.len().saturating_sub(1)))
+    let (timestamp, file) = rec
+        .manifest
+        .frame_files
+        .get(index)
         .ok_or_else(|| "frame index out of bounds".to_string())?;
+    let bytes = std::fs::read(state.recordings_dir.join(&rec.session_id).join(file))
+        .map_err(|e| e.to_string())?;
+    let image = RgbaImage::from_png_bytes(&bytes)?;
     if apply_overlays && !rec.input_events.is_empty() {
         Ok(composite_recording_overlays(
-            &frame.image,
-            frame.timestamp_ms,
+            &image,
+            *timestamp,
             &rec.input_events,
             &rec.input_cfg,
             &[],
         ))
     } else {
-        Ok(frame.image.clone())
+        Ok(image)
     }
 }
 
@@ -1316,24 +1318,19 @@ pub fn export_recording(
         .as_ref()
         .ok_or_else(|| "no completed recording loaded".to_string())?;
 
-    let frames: Vec<RecordedFrame> = if apply_overlays && !rec.input_events.is_empty() {
-        rec.frames
-            .iter()
-            .map(|f| RecordedFrame {
-                timestamp_ms: f.timestamp_ms,
-                image: composite_recording_overlays(
-                    &f.image,
-                    f.timestamp_ms,
-                    &rec.input_events,
-                    &rec.input_cfg,
-                    &[],
-                ),
-            })
-            .collect()
-    } else {
-        rec.frames.clone()
-    };
-
+    let mut frames = RecordingSegmentStore::load_frames(&state.recordings_dir, &rec.manifest)
+        .map_err(|e| e.to_string())?;
+    if apply_overlays && !rec.input_events.is_empty() {
+        for f in &mut frames {
+            f.image = composite_recording_overlays(
+                &f.image,
+                f.timestamp_ms,
+                &rec.input_events,
+                &rec.input_cfg,
+                &[],
+            );
+        }
+    }
     match format.to_ascii_lowercase().as_str() {
         "gif" => export_recording_gif(&frames, trim.as_ref(), out_path).map_err(|e| e.to_string()),
         "webp" => {
@@ -1351,45 +1348,70 @@ pub fn export_recording(
 }
 
 pub fn list_recoverable_recordings(state: &AppState) -> Vec<RecordingSegmentManifest> {
+    let active = state
+        .active_recording
+        .lock()
+        .as_ref()
+        .map(|r| r.session_id.clone());
     RecordingSegmentStore::discover_sessions(&state.recordings_dir)
+        .into_iter()
+        .filter(|m| Some(&m.session_id) != active.as_ref())
+        .collect()
+}
+
+pub fn delete_recording(state: &AppState, id: &str) -> Result<(), String> {
+    if state
+        .active_recording
+        .lock()
+        .as_ref()
+        .is_some_and(|r| r.session_id == id)
+        || state
+            .completed_recording
+            .lock()
+            .as_ref()
+            .is_some_and(|r| r.session_id == id)
+    {
+        return Err("Recording in use".into());
+    }
+    RecordingSegmentStore::delete_session(&state.recordings_dir, id).map_err(|e| e.to_string())
 }
 
 pub fn load_recoverable_recording(
     state: &AppState,
     session_id: &str,
 ) -> Result<RecordingSummary, String> {
-    let manifests = RecordingSegmentStore::discover_sessions(&state.recordings_dir);
+    let manifests = list_recoverable_recordings(state);
     let manifest = manifests
         .into_iter()
         .find(|m| m.session_id == session_id)
         .ok_or_else(|| format!("recording session not found: {session_id}"))?;
-    let frames = RecordingSegmentStore::load_frames(&state.recordings_dir, &manifest)
-        .map_err(|e| e.to_string())?;
+
     let audio_wav_path = manifest
         .audio_wav
         .as_ref()
         .map(|f| state.recordings_dir.join(&manifest.session_id).join(f))
         .filter(|p| p.exists());
-    let duration_ms = frames.last().map(|f| f.timestamp_ms).unwrap_or(0);
+    let duration_ms = manifest.frame_files.last().map_or(0, |f| f.0);
     let summary = RecordingSummary {
         session_id: manifest.session_id.clone(),
         width: manifest.width,
         height: manifest.height,
         fps: manifest.fps,
-        frame_count: frames.len(),
+        frame_count: manifest.frame_files.len(),
+        timestamps: manifest.frame_files.iter().map(|f| f.0).collect(),
         duration_ms,
         has_audio: audio_wav_path.is_some(),
         input_event_count: manifest.input_events.len(),
         input_cfg: InputOverlayConfig::default(),
     };
     *state.completed_recording.lock() = Some(CompletedRecording {
-        session_id: manifest.session_id,
+        session_id: manifest.session_id.clone(),
         width: manifest.width,
         height: manifest.height,
         fps: manifest.fps,
-        frames,
         audio_wav_path,
-        input_events: manifest.input_events,
+        input_events: manifest.input_events.clone(),
+        manifest,
         input_cfg: InputOverlayConfig::default(),
     });
     Ok(summary)

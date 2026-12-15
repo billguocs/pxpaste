@@ -13,7 +13,7 @@ use pxpaste_core::pin::HistoryEntry;
 use pxpaste_core::settings::AppSettings;
 use pxpaste_core::storage::Storage;
 use pxpaste_media::recorder::{
-    InputOverlayConfig, InputOverlayEvent, RecordedFrame, RecordingSegmentStore,
+    InputOverlayConfig, InputOverlayEvent, RecordingSegmentManifest, RecordingSegmentStore,
 };
 use pxpaste_media::stitch::LongScreenshotStitcher;
 use pxpaste_platform::{create_platform_backend, PlatformBackend};
@@ -32,7 +32,6 @@ pub struct ActiveRecording {
     pub stop_flag: Arc<AtomicBool>,
     pub input_cfg: InputOverlayConfig,
     pub input_events: Arc<Mutex<Vec<InputOverlayEvent>>>,
-    pub frames: Arc<Mutex<Vec<RecordedFrame>>>,
     pub store: Arc<Mutex<RecordingSegmentStore>>,
     pub capture_thread: Option<JoinHandle<()>>,
     #[cfg(target_os = "windows")]
@@ -44,7 +43,7 @@ pub struct CompletedRecording {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    pub frames: Vec<RecordedFrame>,
+    pub manifest: RecordingSegmentManifest,
     pub audio_wav_path: Option<PathBuf>,
     pub input_events: Vec<InputOverlayEvent>,
     pub input_cfg: InputOverlayConfig,

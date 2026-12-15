@@ -33,4 +33,5 @@ winresource = "0.1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
 
 [dev-dependencies]
+iced_runtime = "0.14"
 iced_tiny_skia = { version = "0.14", default-features = false, features = ["geometry"] }

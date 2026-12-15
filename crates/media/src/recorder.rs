@@ -66,6 +66,8 @@ pub struct RecordedFrame {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordingSegmentManifest {
     pub session_id: String,
+    #[serde(skip)]
+    pub recorded_at: Option<std::time::SystemTime>,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -93,9 +95,11 @@ impl RecordingSegmentStore {
         max_frames: usize,
     ) -> MediaResult<Self> {
         let session_dir = base_dir.join(&session_id);
-        fs::create_dir_all(&session_dir)?;
+        fs::create_dir_all(base_dir)?;
+        fs::create_dir(&session_dir)?;
         let manifest = RecordingSegmentManifest {
             session_id,
+            recorded_at: None,
             width,
             height,
             fps: fps.max(1),
@@ -119,8 +123,19 @@ impl RecordingSegmentStore {
         }
         let idx = self.manifest.frame_files.len();
         let file_name = format!("frame_{idx:06}.png");
-        let bytes = img.to_png_bytes().map_err(MediaError::Encode)?;
-        fs::write(self.session_dir.join(&file_name), bytes)?;
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+        use image::ImageEncoder;
+        let file = File::create(self.session_dir.join(&file_name))?;
+        let mut writer = std::io::BufWriter::new(file);
+        PngEncoder::new_with_quality(&mut writer, CompressionType::Fast, FilterType::Sub)
+            .write_image(
+                &img.pixels,
+                img.width,
+                img.height,
+                image::ExtendedColorType::Rgba8,
+            )
+            .map_err(|e| MediaError::Encode(e.to_string()))?;
+        writer.flush()?;
         self.manifest.frame_files.push((timestamp_ms, file_name));
         if idx.is_multiple_of(10) {
             self.flush_manifest()?;
@@ -170,16 +185,79 @@ impl RecordingSegmentStore {
             return out;
         };
         for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+                continue;
+            }
             let manifest_path = entry.path().join("manifest.json");
             if let Ok(raw) = fs::read_to_string(manifest_path) {
-                if let Ok(m) = serde_json::from_str::<RecordingSegmentManifest>(&raw) {
-                    if !m.frame_files.is_empty() {
+                if let Ok(mut m) = serde_json::from_str::<RecordingSegmentManifest>(&raw) {
+                    if !m.frame_files.is_empty()
+                        && entry.file_name() == std::ffi::OsStr::new(&m.session_id)
+                        && m.frame_files
+                            .iter()
+                            .enumerate()
+                            .all(|(i, (_, file))| *file == format!("frame_{i:06}.png"))
+                        && m.audio_wav
+                            .as_deref()
+                            .is_none_or(|name| name == "audio.wav")
+                    {
+                        m.recorded_at = entry
+                            .metadata()
+                            .and_then(|v| v.created())
+                            .or_else(|_| {
+                                entry.path().join("frame_000000.png").metadata()?.modified()
+                            })
+                            .ok();
                         out.push(m);
                     }
                 }
             }
         }
+        out.sort_by_key(|m| std::cmp::Reverse(m.recorded_at));
         out
+    }
+
+    pub fn delete_session(base: &Path, id: &str) -> MediaResult<()> {
+        if !id.starts_with("rec-")
+            || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            || !Self::discover_sessions(base)
+                .iter()
+                .any(|m| m.session_id == id)
+        {
+            return Err(MediaError::Decode("Unknown recording".into()));
+        }
+        let dir = base.join(id);
+        if dir.canonicalize()? != base.canonicalize()?.join(id) {
+            return Err(MediaError::Decode("Invalid recording directory".into()));
+        }
+        // Only remove generated segments. Never recurse into user-provided directories.
+        let mut files = Vec::new();
+        for item in fs::read_dir(&dir)? {
+            let item = item?;
+            let name = item.file_name();
+            let name = name.to_string_lossy();
+            if name == "manifest.json" {
+                continue;
+            }
+            let frame = name
+                .strip_prefix("frame_")
+                .and_then(|s| s.strip_suffix(".png"))
+                .is_some_and(|s| s.len() == 6 && s.bytes().all(|c| c.is_ascii_digit()));
+            if !item.file_type()?.is_file()
+                || !(frame || name == "audio.wav" || name == "manifest.json.tmp")
+            {
+                return Err(MediaError::Decode(
+                    "Unexpected files in recording folder".into(),
+                ));
+            }
+            files.push(item.path());
+        }
+        for file in files {
+            fs::remove_file(file)?;
+        }
+        fs::remove_file(dir.join("manifest.json"))?;
+        fs::remove_dir(dir)?;
+        Ok(())
     }
 
     pub fn load_frames(
@@ -775,6 +853,26 @@ fn write_u24_le(dst: &mut [u8], val: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deletes_only_the_selected_recording() {
+        let dir = std::env::temp_dir().join(format!("pxpaste_rec_{}", uuid::Uuid::new_v4()));
+        for id in ["rec-1", "rec-2"] {
+            let mut store = RecordingSegmentStore::create(&dir, id.into(), 2, 2, 30, 5).unwrap();
+            store
+                .push_frame(0, &RgbaImage::new_filled(2, 2, [1, 2, 3, 255]))
+                .unwrap();
+        }
+        assert!(RecordingSegmentStore::delete_session(&dir, "../rec-1").is_err());
+        RecordingSegmentStore::delete_session(&dir, "rec-1").unwrap();
+        assert!(!dir.join("rec-1").exists());
+        assert_eq!(
+            RecordingSegmentStore::discover_sessions(&dir)[0].session_id,
+            "rec-2"
+        );
+        RecordingSegmentStore::delete_session(&dir, "rec-2").unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn exports_trimmed_gif_webp_mp4_with_overlays_and_segment_recovery() {

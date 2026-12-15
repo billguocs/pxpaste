@@ -225,6 +225,12 @@ enum Message {
     OpenRecorderWith(RecordingSummary),
     Recorder(window::Id, RecorderMessage),
     RecorderPlayTick,
+    RecorderFrameReady(
+        window::Id,
+        String,
+        usize,
+        Option<iced_runtime::image::Allocation>,
+    ),
     RecorderExportPicked(String, Option<PathBuf>),
 
     // Global keyboard / lifecycle
@@ -445,7 +451,7 @@ impl DesktopApp {
             .map(|wk| matches!(wk, WindowKind::Recorder(r) if r.playing))
             .unwrap_or(false);
         if rec_playing {
-            subs.push(time::every(Duration::from_millis(66)).map(|_| Message::RecorderPlayTick));
+            subs.push(time::every(Duration::from_millis(16)).map(|_| Message::RecorderPlayTick));
         }
 
         Subscription::batch(subs)
@@ -2762,6 +2768,39 @@ impl DesktopApp {
                 }
                 Task::none()
             }
+            DashboardMessage::ConfirmRecordingDelete(sid) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.deleting_recording = sid;
+                }
+                Task::none()
+            }
+            DashboardMessage::DeleteRecording(sid) => {
+                let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) else {
+                    return Task::none();
+                };
+                if d.deleting_recording.take().as_ref() != Some(&sid) {
+                    return Task::none();
+                }
+                let lang = &d.settings.language;
+                match ops::delete_recording(&self.state, &sid) {
+                    Ok(()) => {
+                        d.recoverable_recs.retain(|m| m.session_id != sid);
+                        d.toast = Some(tr(lang, "录屏已删除", "Recording deleted").into());
+                    }
+                    Err(e) if e == "Recording in use" => {
+                        d.toast = Some(
+                            tr(
+                                lang,
+                                "请先停止录屏或关闭对应的剪辑窗口",
+                                "Stop recording or close the trim window first",
+                            )
+                            .into(),
+                        )
+                    }
+                    Err(e) => d.toast = Some(e),
+                }
+                Task::none()
+            }
             DashboardMessage::LoadRecoverableRecording(sid) => {
                 match ops::load_recoverable_recording(&self.state, &sid) {
                     Ok(sum) => self.update(Message::OpenRecorderWith(sum)),
@@ -4225,7 +4264,7 @@ impl DesktopApp {
                 let _ = ops::start_recording(
                     &self.state,
                     region,
-                    15,
+                    30,
                     false,
                     false,
                     InputOverlayConfig::default(),
@@ -4273,12 +4312,7 @@ impl DesktopApp {
                 };
                 match rmsg {
                     RecorderMessage::TogglePlay => {
-                        rv.playing = !rv.playing;
-                        if rv.playing
-                            && (rv.current_idx < rv.in_idx || rv.current_idx >= rv.out_idx)
-                        {
-                            rv.current_idx = rv.in_idx;
-                        }
+                        rv.toggle_play();
                         Task::none()
                     }
                     RecorderMessage::ScrubChanged(idx) => {
@@ -4291,6 +4325,7 @@ impl DesktopApp {
                         Task::none()
                     }
                     RecorderMessage::TrimInChanged(idx) => {
+                        rv.playing = false;
                         rv.in_idx = idx.min(rv.out_idx);
                         if let Ok(img) =
                             ops::get_recording_frame(&self.state, rv.in_idx, rv.apply_overlays)
@@ -4300,6 +4335,7 @@ impl DesktopApp {
                         Task::none()
                     }
                     RecorderMessage::TrimOutChanged(idx) => {
+                        rv.playing = false;
                         rv.out_idx = idx.max(rv.in_idx);
                         if let Ok(img) =
                             ops::get_recording_frame(&self.state, rv.out_idx, rv.apply_overlays)
@@ -4336,17 +4372,52 @@ impl DesktopApp {
                 }
             }
             Message::RecorderPlayTick => {
-                if let Some(wid) = self.recorder_window_id {
-                    if let Some(WindowKind::Recorder(rv)) = self.windows.get_mut(&wid) {
-                        let next = if rv.current_idx + 1 > rv.out_idx {
-                            rv.in_idx
-                        } else {
-                            rv.current_idx + 1
-                        };
-                        if let Ok(img) =
-                            ops::get_recording_frame(&self.state, next, rv.apply_overlays)
-                        {
-                            rv.set_frame(next, img);
+                let Some(wid) = self.recorder_window_id else {
+                    return Task::none();
+                };
+                let Some(WindowKind::Recorder(rv)) = self.windows.get_mut(&wid) else {
+                    return Task::none();
+                };
+                if !rv.playing || rv.pending_frame.is_some() {
+                    return Task::none();
+                }
+                let next = rv.playback_index();
+                if next == rv.current_idx {
+                    return Task::none();
+                }
+                let sid = rv.summary.session_id.clone();
+                let handle = if rv.apply_overlays && rv.summary.input_event_count > 0 {
+                    let Ok(img) = ops::get_recording_frame(&self.state, next, true) else {
+                        return Task::none();
+                    };
+                    iced_image::Handle::from_rgba(img.width, img.height, img.pixels)
+                } else {
+                    iced_image::Handle::from_path(
+                        self.state
+                            .recordings_dir
+                            .join(&sid)
+                            .join(format!("frame_{next:06}.png")),
+                    )
+                };
+                rv.pending_frame = Some(next);
+                iced_runtime::image::allocate(handle).map(move |result| {
+                    Message::RecorderFrameReady(wid, sid.clone(), next, result.ok())
+                })
+            }
+            Message::RecorderFrameReady(wid, sid, idx, allocation) => {
+                if let Some(WindowKind::Recorder(rv)) = self.windows.get_mut(&wid) {
+                    if rv.summary.session_id == sid && rv.pending_frame == Some(idx) {
+                        rv.pending_frame = None;
+                        if rv.playing {
+                            if let Some(ready) = allocation {
+                                rv.current_idx = idx;
+                                rv.frame_handle = Some(ready.handle().clone());
+                                rv.allocation = Some(ready);
+                            } else if let Ok(img) =
+                                ops::get_recording_frame(&self.state, idx, rv.apply_overlays)
+                            {
+                                rv.set_frame(idx, img);
+                            }
                         }
                     }
                 }

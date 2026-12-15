@@ -179,6 +179,8 @@ pub enum DashboardMessage {
     PinLiveWindow(u64, String),
     RecordRegion(String),
     LoadRecoverableRecording(String),
+    ConfirmRecordingDelete(Option<String>),
+    DeleteRecording(String),
     RunScriptAction(String),
     SyncAccountChanged(String),
     ExportSyncEnvelope,
@@ -277,6 +279,7 @@ pub struct DashboardState {
     pub region_history: Vec<RegionHistoryEntry>,
     pub recoverable_recs: Vec<RecordingSegmentManifest>,
     pub recording_active: bool,
+    pub deleting_recording: Option<String>,
     pub sync_account: String,
     pub sync_local_json: String,
     pub sync_remote_json: String,
@@ -367,6 +370,7 @@ impl DashboardState {
             region_history,
             recoverable_recs,
             recording_active,
+            deleting_recording: None,
             sync_account: "user-local".into(),
             sync_local_json: String::new(),
             sync_remote_json: String::new(),
@@ -2515,25 +2519,69 @@ fn view_tools(st: &DashboardState) -> Element<'_, DashboardMessage> {
         );
     } else {
         for m in &st.recoverable_recs {
-            rec_col = rec_col.push(
+            let label = m
+                .recorded_at
+                .map(|time| {
+                    chrono::DateTime::<Local>::from(time)
+                        .format("rec-%Y%m%d-%H%M%S")
+                        .to_string()
+                })
+                .unwrap_or_else(|| m.session_id.chars().take(19).collect());
+            let confirm = st.deleting_recording.as_ref() == Some(&m.session_id);
+            let actions = if confirm {
                 row![
-                    text(format!(
-                        "{} ({}×{}, {}f)",
-                        m.session_id,
-                        m.width,
-                        m.height,
-                        m.frame_files.len()
-                    ))
-                    .size(12)
-                    .style(txt_secondary),
-                    Space::new().width(Length::Fill),
+                    dash_btn(
+                        tr(lang, "取消", "Cancel"),
+                        false,
+                        false,
+                        DashboardMessage::ConfirmRecordingDelete(None)
+                    ),
+                    dash_btn(
+                        tr(lang, "永久删除", "Delete now"),
+                        false,
+                        true,
+                        DashboardMessage::DeleteRecording(m.session_id.clone())
+                    ),
+                ]
+            } else {
+                row![
                     dash_btn(
                         tr(lang, "打开剪辑", "Open Trim"),
                         true,
                         false,
-                        DashboardMessage::LoadRecoverableRecording(m.session_id.clone()),
+                        DashboardMessage::LoadRecoverableRecording(m.session_id.clone())
+                    ),
+                    dash_btn(
+                        tr(lang, "删除", "Delete"),
+                        false,
+                        true,
+                        DashboardMessage::ConfirmRecordingDelete(Some(m.session_id.clone()))
                     ),
                 ]
+            }
+            .spacing(5);
+            let meta = if confirm {
+                tr(lang, "同时删除帧和音频", "Remove frames and audio").to_owned()
+            } else {
+                format!(
+                    "{} × {} · {} {}",
+                    m.width,
+                    m.height,
+                    m.frame_files.len(),
+                    tr(lang, "帧", "frames")
+                )
+            };
+            rec_col = rec_col.push(
+                row![
+                    column![
+                        text(label).size(12).style(txt_primary),
+                        text(meta).size(11).style(txt_muted)
+                    ]
+                    .width(Length::Fill)
+                    .spacing(2),
+                    actions,
+                ]
+                .spacing(6)
                 .align_y(Alignment::Center),
             );
         }
