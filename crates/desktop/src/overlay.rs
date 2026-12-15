@@ -58,6 +58,7 @@ pub enum DragMode {
     MovingSelection,
     ResizingSelection(HandleId),
     DrawingAnnotation,
+    EditingAnnotation,
     AddingMultiRect,
 }
 
@@ -439,7 +440,7 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
                 canvas_state.last_click_pos = Some(pos);
 
                 let pt = self.state.local_to_logical(pos, bounds);
-                if is_double {
+                if is_double && self.state.edit.is_none() {
                     return Some(
                         canvas::Action::publish(OverlayMessage::DoubleClicked { logical: pt })
                             .and_capture(),
@@ -576,26 +577,23 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
                     &combined,
                 );
                 if let Some(edit) = &self.state.edit {
-                    let r = edit.bounds();
                     let sx =
                         sel_local.width / (sel.width * self.state.anchor_scale()).max(1.0) as f32;
                     let sy =
                         sel_local.height / (sel.height * self.state.anchor_scale()).max(1.0) as f32;
-                    let x = sel_local.x + r.x as f32 * sx;
-                    let y = sel_local.y + r.y as f32 * sy;
-                    for cx in [x - 3.0, x + r.width as f32 * sx + 3.0] {
-                        for cy in [y - 3.0, y + r.height as f32 * sy + 3.0] {
-                            ui.fill_rectangle(
-                                Point::new(cx - 3.0, cy - 3.0),
-                                Size::new(6.0, 6.0),
-                                Color::WHITE,
-                            );
-                            ui.fill_rectangle(
-                                Point::new(cx - 2.0, cy - 2.0),
-                                Size::new(4.0, 4.0),
-                                Color::from_rgb8(2, 132, 199),
-                            );
-                        }
+                    for (pt, _) in edit.handles() {
+                        let x = sel_local.x + pt.x as f32 * sx;
+                        let y = sel_local.y + pt.y as f32 * sy;
+                        ui.fill_rectangle(
+                            Point::new(x - 4.0, y - 4.0),
+                            Size::new(8.0, 8.0),
+                            Color::WHITE,
+                        );
+                        ui.fill_rectangle(
+                            Point::new(x - 3.0, y - 3.0),
+                            Size::new(6.0, 6.0),
+                            Color::from_rgb8(2, 132, 199),
+                        );
                     }
                 }
             }
@@ -822,6 +820,19 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
         if let (Some(sel), Some(pos)) = (self.state.selection, cursor.position_in(bounds)) {
+            if let Some(edit) = &self.state.edit {
+                use crate::overlay_edit::Grip;
+                let p = self
+                    .state
+                    .logical_to_doc_pixel(self.state.local_to_logical(pos, bounds));
+                if let Some(grip) = edit.grip(p, self.state.anchor_scale()) {
+                    return match grip {
+                        Grip::Move => mouse::Interaction::Grab,
+                        Grip::Corner(x, y) if x != y => mouse::Interaction::ResizingDiagonallyUp,
+                        _ => mouse::Interaction::ResizingDiagonallyDown,
+                    };
+                }
+            }
             if self.state.active_tool == OverlayTool::Select {
                 let local_sel = self.state.logical_rect_to_local(sel, bounds);
                 if let Some(h) = hit_test_handle(local_sel, pos) {

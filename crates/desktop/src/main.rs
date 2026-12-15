@@ -1143,6 +1143,9 @@ impl DesktopApp {
                 if let Some(ov) = self.active_overlay_mut() {
                     ov.cursor_local = Some(local);
                     ov.cursor_logical = Some(logical);
+                    if ov.grab_edit(ov.logical_to_doc_pixel(logical)) {
+                        return Task::none();
+                    }
                     ov.finish_edit(true);
                     ov.inline_prompt = None;
                     ov.drag_anchor = Some(logical);
@@ -1342,6 +1345,7 @@ impl DesktopApp {
                                 ));
                             }
                         }
+                        DragMode::EditingAnnotation => ov.drag_edit(logical),
                         DragMode::DrawingAnnotation => {
                             if let Some(anchor) = ov.drag_anchor {
                                 let start_doc = ov.logical_to_doc_pixel(anchor);
@@ -1420,6 +1424,10 @@ impl DesktopApp {
                             }
                             ov.drag_mode = DragMode::None;
                             ov.drag_anchor = None;
+                        }
+                        DragMode::EditingAnnotation => {
+                            ov.drag_edit(logical);
+                            ov.drag_mode = DragMode::None;
                         }
                         DragMode::DrawingAnnotation => {
                             if let Some(finished) = ov.draft_annotation.take() {
