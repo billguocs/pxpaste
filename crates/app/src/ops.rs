@@ -22,9 +22,8 @@ use pxpaste_media::pdf::{
     PdfPaginationPlan,
 };
 use pxpaste_media::recorder::{
-    composite_recording_overlays, export_recording_gif, export_recording_mp4,
-    export_recording_webp, InputOverlayConfig, InputOverlayEvent, RecordingSegmentManifest,
-    RecordingSegmentStore, TrimRange,
+    composite_recording_overlays, export_segments, InputOverlayConfig, InputOverlayEvent,
+    RecordingSegmentManifest, RecordingSegmentStore, TrimRange,
 };
 use pxpaste_media::stitch::{LongScreenshotStitcher, StitchDirection, StitchUpdate};
 use pxpaste_media::{generate_encoding_preview, save_image_to_path, ExportOptions};
@@ -1304,7 +1303,7 @@ pub fn stop_recording(state: &AppState) -> Result<RecordingSummary, String> {
         input_cfg: rec.input_cfg.clone(),
     };
 
-    *state.completed_recording.lock() = Some(CompletedRecording {
+    *state.completed_recording.lock() = Some(Arc::new(CompletedRecording {
         session_id: rec.session_id,
         width,
         height,
@@ -1313,7 +1312,7 @@ pub fn stop_recording(state: &AppState) -> Result<RecordingSummary, String> {
         audio_wav_path,
         input_events,
         input_cfg: rec.input_cfg,
-    });
+    }));
 
     Ok(summary)
 }
@@ -1323,9 +1322,10 @@ pub fn get_recording_frame(
     index: usize,
     apply_overlays: bool,
 ) -> Result<RgbaImage, String> {
-    let guard = state.completed_recording.lock();
-    let rec = guard
-        .as_ref()
+    let rec = state
+        .completed_recording
+        .lock()
+        .clone()
         .ok_or_else(|| "no completed recording loaded".to_string())?;
     let (timestamp, file) = rec
         .manifest
@@ -1350,43 +1350,24 @@ pub fn get_recording_frame(
 
 pub fn export_recording(
     state: &AppState,
+    rec: &CompletedRecording,
     format: &str,
     trim: Option<TrimRange>,
     out_path: &Path,
     apply_overlays: bool,
 ) -> Result<usize, String> {
-    let guard = state.completed_recording.lock();
-    let rec = guard
-        .as_ref()
-        .ok_or_else(|| "no completed recording loaded".to_string())?;
-
-    let mut frames = RecordingSegmentStore::load_frames(&state.recordings_dir, &rec.manifest)
-        .map_err(|e| e.to_string())?;
-    if apply_overlays && !rec.input_events.is_empty() {
-        for f in &mut frames {
-            f.image = composite_recording_overlays(
-                &f.image,
-                f.timestamp_ms,
-                &rec.input_events,
-                &rec.input_cfg,
-                &[],
-            );
-        }
-    }
-    match format.to_ascii_lowercase().as_str() {
-        "gif" => export_recording_gif(&frames, trim.as_ref(), out_path).map_err(|e| e.to_string()),
-        "webp" => {
-            export_recording_webp(&frames, trim.as_ref(), out_path).map_err(|e| e.to_string())
-        }
-        "mp4" => export_recording_mp4(
-            &frames,
-            trim.as_ref(),
-            rec.audio_wav_path.as_deref(),
-            out_path,
-        )
-        .map_err(|e| e.to_string()),
-        other => Err(format!("unsupported recording export format: {other}")),
-    }
+    let overlays = (apply_overlays && !rec.input_events.is_empty())
+        .then_some((rec.input_events.as_slice(), &rec.input_cfg));
+    export_segments(
+        &state.recordings_dir,
+        &rec.manifest,
+        format,
+        trim.as_ref(),
+        rec.audio_wav_path.as_deref(),
+        out_path,
+        overlays,
+    )
+    .map_err(|e| e.to_string())
 }
 
 pub fn list_recoverable_recordings(state: &AppState) -> Vec<RecordingSegmentManifest> {
@@ -1446,7 +1427,7 @@ pub fn load_recoverable_recording(
         input_event_count: manifest.input_events.len(),
         input_cfg: InputOverlayConfig::default(),
     };
-    *state.completed_recording.lock() = Some(CompletedRecording {
+    *state.completed_recording.lock() = Some(Arc::new(CompletedRecording {
         session_id: manifest.session_id.clone(),
         width: manifest.width,
         height: manifest.height,
@@ -1455,7 +1436,7 @@ pub fn load_recoverable_recording(
         input_events: manifest.input_events.clone(),
         manifest,
         input_cfg: InputOverlayConfig::default(),
-    });
+    }));
     Ok(summary)
 }
 

@@ -229,7 +229,8 @@ enum Message {
     Recorder(window::Id, RecorderMessage),
     RecorderPlayTick,
     RecorderFrameReady(window::Id, String, usize, Option<iced_image::Handle>),
-    RecorderExportPicked(String, Option<PathBuf>),
+    RecorderExportPicked(String, String, Option<PathBuf>),
+    RecorderExportDone(String, PathBuf, Result<usize, String>),
 
     // Global keyboard / lifecycle
     KeyPressed {
@@ -255,6 +256,7 @@ struct DesktopApp {
     longshot_window_id: Option<window::Id>,
     longshot_starting: bool,
     recorder_window_id: Option<window::Id>,
+    exporting_session: Option<String>,
     recording_after_close: Option<(window::Id, LogicalRect)>,
     /// Separate mapping from persisted pin ID to active Iced `window::Id`.
     pin_windows: HashMap<String, window::Id>,
@@ -314,6 +316,7 @@ impl DesktopApp {
             longshot_window_id: None,
             longshot_starting: false,
             recorder_window_id: None,
+            exporting_session: None,
             recording_after_close: None,
             pin_windows: HashMap::new(),
             hovered_pin_window: None,
@@ -2910,6 +2913,17 @@ impl DesktopApp {
                     return Task::none();
                 }
                 let lang = &d.settings.language;
+                if self.exporting_session.as_ref() == Some(&sid) {
+                    d.toast = Some(
+                        tr(
+                            lang,
+                            "正在导出，请稍后再删除",
+                            "Export in progress. Try deleting later.",
+                        )
+                        .into(),
+                    );
+                    return Task::none();
+                }
                 match ops::delete_recording(&self.state, &sid) {
                     Ok(()) => {
                         d.recoverable_recs.retain(|m| m.session_id != sid);
@@ -4495,6 +4509,10 @@ impl DesktopApp {
                         Task::none()
                     }
                     RecorderMessage::ExportFormat(fmt) => {
+                        if self.exporting_session.is_some() {
+                            return Task::none();
+                        }
+                        let sid = rv.summary.session_id.clone();
                         rv.playing = false;
                         let ext = fmt.clone();
                         Task::perform(
@@ -4509,7 +4527,7 @@ impl DesktopApp {
                                     .await
                                     .map(|h| h.path().to_path_buf())
                             },
-                            move |p| Message::RecorderExportPicked(fmt.clone(), p),
+                            move |p| Message::RecorderExportPicked(sid.clone(), fmt.clone(), p),
                         )
                     }
                 }
@@ -4559,28 +4577,73 @@ impl DesktopApp {
                 }
                 Task::none()
             }
-            Message::RecorderExportPicked(fmt, Some(path)) => {
-                if let Some(wid) = self.recorder_window_id {
-                    if let Some(WindowKind::Recorder(rv)) = self.windows.get_mut(&wid) {
-                        let trim = rv.trim_range_ms();
-                        let res = ops::export_recording(
-                            &self.state,
-                            &fmt,
-                            Some(trim),
-                            &path,
-                            rv.apply_overlays,
-                        );
+            Message::RecorderExportPicked(sid, fmt, Some(path)) => {
+                let Some(WindowKind::Recorder(rv)) = self
+                    .recorder_window_id
+                    .and_then(|id| self.windows.get_mut(&id))
+                else {
+                    return Task::none();
+                };
+                if self.exporting_session.is_some() || rv.summary.session_id != sid {
+                    return Task::none();
+                }
+                let Some(rec) = self
+                    .state
+                    .completed_recording
+                    .lock()
+                    .clone()
+                    .filter(|rec| rec.session_id == sid)
+                else {
+                    return Task::none();
+                };
+                let trim = rv.trim_range_ms();
+                let overlays = rv.apply_overlays;
+                let state = self.state.clone();
+                rv.export_status = tr(&rv.language, "正在导出…", "Exporting…").into();
+                self.exporting_session = Some(sid.clone());
+                let (tx, rx) = iced::futures::channel::oneshot::channel();
+                let dest = path.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(ops::export_recording(
+                        &state,
+                        &rec,
+                        &fmt,
+                        Some(trim),
+                        &dest,
+                        overlays,
+                    ));
+                });
+                Task::perform(
+                    async move {
+                        rx.await
+                            .unwrap_or_else(|_| Err("Export interrupted".into()))
+                    },
+                    move |res| Message::RecorderExportDone(sid.clone(), path.clone(), res),
+                )
+            }
+            Message::RecorderExportPicked(_, _, None) => Task::none(),
+            Message::RecorderExportDone(sid, path, res) => {
+                self.exporting_session = None;
+                if let Some(WindowKind::Recorder(rv)) = self
+                    .recorder_window_id
+                    .and_then(|id| self.windows.get_mut(&id))
+                {
+                    if rv.summary.session_id == sid {
                         rv.export_status = match res {
-                            Ok(b) => {
-                                format!("Exported {:.1} KB → {}", b as f64 / 1024.0, path.display())
+                            Ok(b) => format!(
+                                "{} {:.1} KB → {}",
+                                tr(&rv.language, "已导出", "Exported"),
+                                b as f64 / 1024.0,
+                                path.display()
+                            ),
+                            Err(e) => {
+                                format!("{} {e}", tr(&rv.language, "导出失败", "Export failed"))
                             }
-                            Err(e) => format!("Export error: {e}"),
                         };
                     }
                 }
                 Task::none()
             }
-            Message::RecorderExportPicked(_, None) => Task::none(),
 
             // Keyboard handling
             Message::KeyPressed {

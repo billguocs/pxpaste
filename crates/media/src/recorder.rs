@@ -1,11 +1,11 @@
 use std::fs::{self, File};
-use std::io::{Cursor, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use gif::{Encoder as GifEncoder, Frame as GifFrame, Repeat};
 use image::codecs::jpeg::JpegEncoder;
-use image::{DynamicImage, ImageFormat};
+use image::ImageEncoder;
 use pxpaste_core::annotation::{AnnotationKind, AnnotationObject, RgbaColor};
 use pxpaste_core::compositor::composite_with_annotations;
 use pxpaste_core::document::RgbaImage;
@@ -124,7 +124,6 @@ impl RecordingSegmentStore {
         let idx = self.manifest.frame_files.len();
         let file_name = format!("frame_{idx:06}.png");
         use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-        use image::ImageEncoder;
         let file = File::create(self.session_dir.join(&file_name))?;
         let mut writer = std::io::BufWriter::new(file);
         PngEncoder::new_with_quality(&mut writer, CompressionType::Fast, FilterType::Sub)
@@ -166,14 +165,11 @@ impl RecordingSegmentStore {
     }
 
     fn flush_manifest(&self) -> MediaResult<()> {
-        let json = serde_json::to_string_pretty(&self.manifest)
-            .map_err(|e| MediaError::Encode(e.to_string()))?;
+        let json =
+            serde_json::to_vec(&self.manifest).map_err(|e| MediaError::Encode(e.to_string()))?;
         let tmp = self.session_dir.join("manifest.json.tmp");
         let dst = self.session_dir.join("manifest.json");
         fs::write(&tmp, json)?;
-        if dst.exists() {
-            let _ = fs::remove_file(&dst);
-        }
         fs::rename(tmp, dst)?;
         Ok(())
     }
@@ -283,14 +279,22 @@ pub fn filter_trimmed_frames<'a>(
     frames: &'a [RecordedFrame],
     trim: Option<&TrimRange>,
 ) -> Vec<&'a RecordedFrame> {
+    select_range(frames, trim, |f| f.timestamp_ms)
+}
+
+fn select_range<'a, T>(
+    frames: &'a [T],
+    trim: Option<&TrimRange>,
+    timestamp: impl Fn(&T) -> u64,
+) -> Vec<&'a T> {
     let Some(range) = trim else {
         return frames.iter().collect();
     };
     let start = range.start_ms.min(range.end_ms);
     let end = range.start_ms.max(range.end_ms);
-    let filtered: Vec<&RecordedFrame> = frames
+    let filtered: Vec<&T> = frames
         .iter()
-        .filter(|f| f.timestamp_ms >= start && f.timestamp_ms <= end)
+        .filter(|f| (start..=end).contains(&timestamp(f)))
         .collect();
     if filtered.is_empty() && !frames.is_empty() {
         vec![&frames[0]]
@@ -475,18 +479,117 @@ fn blit_camera_pip(canvas: &mut RgbaImage, cam: &RgbaImage, cfg: &CameraPipConfi
     }
 }
 
+// Keep only timing metadata in memory. The loader is replayable for the MP4 fallback.
+struct ExportFrames<'a> {
+    times: Vec<u64>,
+    width: u32,
+    height: u32,
+    load: &'a dyn Fn(usize) -> MediaResult<RgbaImage>,
+}
+
+impl ExportFrames<'_> {
+    fn image(&self, i: usize) -> MediaResult<RgbaImage> {
+        let image = (self.load)(i)?;
+        if image.width != self.width
+            || image.height != self.height
+            || image.width == 0
+            || image.height == 0
+            || (image.width as usize)
+                .checked_mul(image.height as usize)
+                .and_then(|n| n.checked_mul(4))
+                != Some(image.pixels.len())
+        {
+            return Err(MediaError::Decode("invalid frame dimensions".into()));
+        }
+        Ok(image)
+    }
+
+    fn delay(&self, i: usize) -> u64 {
+        self.times[i + 1]
+            .saturating_sub(self.times[i])
+            .clamp(20, 2000)
+    }
+}
+
+pub fn export_segments(
+    base: &Path,
+    manifest: &RecordingSegmentManifest,
+    format: &str,
+    trim: Option<&TrimRange>,
+    audio: Option<&Path>,
+    out: &Path,
+    overlays: Option<(&[InputOverlayEvent], &InputOverlayConfig)>,
+) -> MediaResult<usize> {
+    let selected = select_range(&manifest.frame_files, trim, |entry| entry.0);
+    if selected.is_empty() {
+        return Err(MediaError::Encode("no frames to export".into()));
+    }
+    let dir = base.join(&manifest.session_id);
+    let frames = ExportFrames {
+        times: selected.iter().map(|entry| entry.0).collect(),
+        width: manifest.width,
+        height: manifest.height,
+        load: &|i| {
+            let (ts, file) = selected[i];
+            let image = RgbaImage::from_png_bytes(&fs::read(dir.join(file))?)
+                .map_err(MediaError::Decode)?;
+            Ok(match overlays {
+                Some((events, cfg)) => composite_recording_overlays(&image, *ts, events, cfg, &[]),
+                None => image,
+            })
+        },
+    };
+    // A late decode failure must not replace an existing export with a partial file.
+    let tmp = out.with_file_name(format!(".pxpaste-{}.tmp", uuid::Uuid::new_v4()));
+    let result = match format.to_ascii_lowercase().as_str() {
+        "gif" => write_gif(&frames, &tmp),
+        "webp" => write_webp(&frames, &tmp),
+        "mp4" => write_mp4(&frames, audio, &tmp),
+        other => {
+            return Err(MediaError::Encode(format!(
+                "unsupported recording export format: {other}"
+            )))
+        }
+    }
+    .and_then(|size| {
+        fs::rename(&tmp, out)?;
+        Ok(size)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+fn with_memory_frames(
+    frames: &[RecordedFrame],
+    trim: Option<&TrimRange>,
+    write: impl FnOnce(&ExportFrames<'_>) -> MediaResult<usize>,
+) -> MediaResult<usize> {
+    let selected = filter_trimmed_frames(frames, trim);
+    let first = selected
+        .first()
+        .ok_or_else(|| MediaError::Encode("no frames to export".into()))?;
+    write(&ExportFrames {
+        width: first.image.width,
+        height: first.image.height,
+        times: selected.iter().map(|f| f.timestamp_ms).collect(),
+        load: &|i| Ok(selected[i].image.clone()),
+    })
+}
+
 /// M5: Pure-Rust animated GIF exporter with recalculated trimmed frame delays.
 pub fn export_recording_gif(
     frames: &[RecordedFrame],
     trim: Option<&TrimRange>,
     out_path: &Path,
 ) -> MediaResult<usize> {
-    let selected = filter_trimmed_frames(frames, trim);
-    if selected.is_empty() {
-        return Err(MediaError::Encode("no frames to export".into()));
-    }
-    let width = selected[0].image.width as u16;
-    let height = selected[0].image.height as u16;
+    with_memory_frames(frames, trim, |source| write_gif(source, out_path))
+}
+
+fn write_gif(frames: &ExportFrames<'_>, out_path: &Path) -> MediaResult<usize> {
+    let width = frames.width as u16;
+    let height = frames.height as u16;
     let mut file = File::create(out_path)?;
     {
         let mut encoder = GifEncoder::new(&mut file, width, height, &[])
@@ -495,21 +598,15 @@ pub fn export_recording_gif(
             .set_repeat(Repeat::Infinite)
             .map_err(|e| MediaError::Encode(e.to_string()))?;
 
-        for (i, frame) in selected.iter().enumerate() {
-            let dt_ms = if i + 1 < selected.len() {
-                selected[i + 1]
-                    .timestamp_ms
-                    .saturating_sub(frame.timestamp_ms)
-                    .clamp(20, 2000)
+        for i in 0..frames.times.len() {
+            let dt_ms = if i + 1 < frames.times.len() {
+                frames.delay(i)
             } else if i > 0 {
-                frame
-                    .timestamp_ms
-                    .saturating_sub(selected[i - 1].timestamp_ms)
-                    .clamp(20, 2000)
+                frames.delay(i - 1)
             } else {
                 100
             };
-            let mut rgba = frame.image.pixels.clone();
+            let mut rgba = frames.image(i)?.pixels;
             let mut gif_frame = GifFrame::from_rgba_speed(width, height, &mut rgba, 10);
             gif_frame.delay = ((dt_ms as f64 / 10.0).round() as u16).max(2);
             encoder
@@ -527,13 +624,17 @@ pub fn export_recording_webp(
     trim: Option<&TrimRange>,
     out_path: &Path,
 ) -> MediaResult<usize> {
-    let selected = filter_trimmed_frames(frames, trim);
-    if selected.is_empty() {
-        return Err(MediaError::Encode("no frames to export".into()));
-    }
-    let w = selected[0].image.width;
-    let h = selected[0].image.height;
+    with_memory_frames(frames, trim, |source| write_webp(source, out_path))
+}
 
+fn write_webp(frames: &ExportFrames<'_>, out_path: &Path) -> MediaResult<usize> {
+    let w = frames.width;
+    let h = frames.height;
+    if w == 0 || h == 0 {
+        return Err(MediaError::Encode("invalid WebP dimensions".into()));
+    }
+    let mut out = File::create(out_path)?;
+    out.write_all(b"RIFF\0\0\0\0WEBP")?;
     let mut body = Vec::new();
     // VP8X chunk (10 bytes): flags bit 1 = Animation (0x02), bit 4 = Alpha (0x10)
     let mut vp8x = [0u8; 10];
@@ -545,27 +646,22 @@ pub fn export_recording_webp(
     // ANIM chunk (6 bytes): bg_color BGRA (0) + loop_count (0 = infinite)
     push_riff_chunk(&mut body, b"ANIM", &[0, 0, 0, 0, 0, 0]);
 
-    for (i, frame) in selected.iter().enumerate() {
-        let dt_ms = if i + 1 < selected.len() {
-            selected[i + 1]
-                .timestamp_ms
-                .saturating_sub(frame.timestamp_ms)
-                .clamp(20, 2000) as u32
+    out.write_all(&body)?;
+    for i in 0..frames.times.len() {
+        let dt_ms = if i + 1 < frames.times.len() {
+            frames.delay(i) as u32
         } else {
             66
         };
-        // Encode frame as single lossless WebP via `image`, then extract its VP8L chunk payload
-        let raw_img = image::RgbaImage::from_raw(
-            frame.image.width,
-            frame.image.height,
-            frame.image.pixels.clone(),
-        )
-        .ok_or_else(|| MediaError::Encode("invalid frame dims".into()))?;
-        let mut single_webp = Cursor::new(Vec::new());
-        DynamicImage::ImageRgba8(raw_img)
-            .write_to(&mut single_webp, ImageFormat::WebP)
+        let mut webp_bytes = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut webp_bytes)
+            .write_image(
+                &frames.image(i)?.pixels,
+                w,
+                h,
+                image::ExtendedColorType::Rgba8,
+            )
             .map_err(|e| MediaError::Encode(e.to_string()))?;
-        let webp_bytes = single_webp.into_inner();
         let vp8_chunk = if webp_bytes.len() > 12 {
             &webp_bytes[12..]
         } else {
@@ -581,17 +677,17 @@ pub fn export_recording_webp(
         hdr[15] = 0x02; // Do not blend, replace
         anmf.extend_from_slice(&hdr);
         anmf.extend_from_slice(vp8_chunk);
+        body.clear();
         push_riff_chunk(&mut body, b"ANMF", &anmf);
+        out.write_all(&body)?;
     }
-
-    let mut out = File::create(out_path)?;
-    let riff_size = (4 + body.len()) as u32;
-    out.write_all(b"RIFF")?;
+    let size = out.stream_position()?;
+    let riff_size = u32::try_from(size - 8)
+        .map_err(|_| MediaError::Encode("WebP exceeds RIFF limit".into()))?;
+    out.seek(SeekFrom::Start(4))?;
     out.write_all(&riff_size.to_le_bytes())?;
-    out.write_all(b"WEBP")?;
-    out.write_all(&body)?;
     out.sync_all()?;
-    Ok(12 + body.len())
+    Ok(size as usize)
 }
 
 /// M5: Exports trimmed recording (+ optional audio WAV) to MP4.
@@ -603,18 +699,19 @@ pub fn export_recording_mp4(
     audio_wav: Option<&Path>,
     out_path: &Path,
 ) -> MediaResult<usize> {
-    let selected = filter_trimmed_frames(frames, trim);
-    if selected.is_empty() {
-        return Err(MediaError::Encode("no frames to export".into()));
-    }
+    with_memory_frames(frames, trim, |source| {
+        write_mp4(source, audio_wav, out_path)
+    })
+}
 
+fn write_mp4(
+    frames: &ExportFrames<'_>,
+    audio_wav: Option<&Path>,
+    out_path: &Path,
+) -> MediaResult<usize> {
+    let selected = &frames.times;
     let avg_fps = if selected.len() >= 2 {
-        let dur_ms = selected
-            .last()
-            .unwrap()
-            .timestamp_ms
-            .saturating_sub(selected[0].timestamp_ms)
-            .max(1);
+        let dur_ms = selected.last().unwrap().saturating_sub(selected[0]).max(1);
         (((selected.len() - 1) as f64 * 1000.0) / dur_ms as f64)
             .round()
             .clamp(5.0, 60.0) as u32
@@ -623,30 +720,34 @@ pub fn export_recording_mp4(
     };
 
     // Try system ffmpeg first for H.264 + AAC MP4
-    if let Ok(written) = try_ffmpeg_mp4(&selected, avg_fps, audio_wav, out_path) {
+    if let Ok(written) = try_ffmpeg_mp4(frames, avg_fps, audio_wav, out_path) {
         return Ok(written);
     }
 
     // Pure-Rust fallback: write a valid self-contained MJPEG-in-ISO-BMFF container so export never fails offline
-    write_mjpeg_mp4_fallback(&selected, avg_fps, out_path)
+    write_mjpeg_mp4_fallback(frames, avg_fps, out_path)
 }
 
 fn try_ffmpeg_mp4(
-    frames: &[&RecordedFrame],
+    frames: &ExportFrames<'_>,
     fps: u32,
     audio_wav: Option<&Path>,
     out_path: &Path,
 ) -> MediaResult<usize> {
-    let tmp_dir = std::env::temp_dir().join(format!("pxpaste_mp4_{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&tmp_dir)?;
-    for (idx, frame) in frames.iter().enumerate() {
-        let png = frame.image.to_png_bytes().map_err(MediaError::Encode)?;
-        fs::write(tmp_dir.join(format!("f_{idx:06}.png")), png)?;
-    }
-
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-y", "-framerate", &fps.to_string(), "-i"])
-        .arg(tmp_dir.join("f_%06d.png"));
+    cmd.stdin(std::process::Stdio::piped()).args([
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "rgba",
+        "-video_size",
+        &format!("{}x{}", frames.width, frames.height),
+        "-framerate",
+        &fps.to_string(),
+        "-i",
+        "pipe:0",
+    ]);
     if let Some(wav) = audio_wav {
         if wav.exists() {
             cmd.args(["-i"]).arg(wav).args(["-c:a", "aac", "-shortest"]);
@@ -661,12 +762,19 @@ fn try_ffmpeg_mp4(
         "pad=ceil(iw/2)*2:ceil(ih/2)*2",
         "-movflags",
         "+faststart",
+        "-f",
+        "mp4",
     ])
     .arg(out_path);
-
-    let status = cmd.status();
-    let _ = fs::remove_dir_all(&tmp_dir);
-
+    let mut child = cmd.spawn()?;
+    let mut input = child.stdin.take().expect("piped stdin");
+    let sent = (0..frames.times.len()).try_for_each(|i| -> MediaResult<()> {
+        input.write_all(&frames.image(i)?.pixels)?;
+        Ok(())
+    });
+    drop(input);
+    let status = child.wait();
+    sent?;
     match status {
         Ok(s) if s.success() => Ok(fs::metadata(out_path)?.len() as usize),
         _ => Err(MediaError::Encode("ffmpeg unavailable or failed".into())),
@@ -676,22 +784,12 @@ fn try_ffmpeg_mp4(
 /// Writes a valid ISO-BMFF MP4 container (`ftyp` + `mdat` + `moov` with `mp4v`/JPEG samples)
 /// purely in Rust when no external `ffmpeg` binary is installed.
 fn write_mjpeg_mp4_fallback(
-    frames: &[&RecordedFrame],
+    frames: &ExportFrames<'_>,
     fps: u32,
     out_path: &Path,
 ) -> MediaResult<usize> {
-    let w = frames[0].image.width;
-    let h = frames[0].image.height;
-    let mut jpeg_frames: Vec<Vec<u8>> = Vec::with_capacity(frames.len());
-    for frame in frames {
-        let rgb = crate::flatten_rgba_to_rgb_white(&frame.image);
-        let mut buf = Vec::new();
-        let mut enc = JpegEncoder::new_with_quality(&mut buf, 85);
-        enc.encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
-            .map_err(|e| MediaError::Encode(e.to_string()))?;
-        jpeg_frames.push(buf);
-    }
-
+    let w = frames.width;
+    let h = frames.height;
     // ftyp box
     let mut ftyp = Vec::new();
     ftyp.extend_from_slice(b"isom");
@@ -699,21 +797,33 @@ fn write_mjpeg_mp4_fallback(
     ftyp.extend_from_slice(b"isomiso2mp41");
     let ftyp_box = mp4_box(b"ftyp", &ftyp);
 
-    // mdat payload
-    let mdat_header_offset = ftyp_box.len() as u32 + 8;
-    let mut mdat_payload = Vec::new();
-    let mut chunk_offsets = Vec::with_capacity(jpeg_frames.len());
-    let mut sample_sizes = Vec::with_capacity(jpeg_frames.len());
-    for jf in &jpeg_frames {
-        chunk_offsets.push(mdat_header_offset + mdat_payload.len() as u32);
-        sample_sizes.push(jf.len() as u32);
-        mdat_payload.extend_from_slice(jf);
+    let mut out = File::create(out_path)?;
+    out.write_all(&ftyp_box)?;
+    let mdat_start = out.stream_position()?;
+    out.write_all(b"\0\0\0\0mdat")?;
+    let mut chunk_offsets = Vec::with_capacity(frames.times.len());
+    let mut sample_sizes = Vec::with_capacity(frames.times.len());
+    let offset = |pos: u64| {
+        u32::try_from(pos).map_err(|_| MediaError::Encode("MP4 exceeds 32-bit offset limit".into()))
+    };
+    let mut buf = Vec::new();
+    for i in 0..frames.times.len() {
+        let rgb = crate::flatten_rgba_to_rgb_white(&frames.image(i)?);
+        buf.clear();
+        JpegEncoder::new_with_quality(&mut buf, 85)
+            .encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
+            .map_err(|e| MediaError::Encode(e.to_string()))?;
+        chunk_offsets.push(offset(out.stream_position()?)?);
+        sample_sizes.push(offset(buf.len() as u64)?);
+        out.write_all(&buf)?;
     }
-    let mdat_box = mp4_box(b"mdat", &mdat_payload);
-
+    let end = out.stream_position()?;
+    out.seek(SeekFrom::Start(mdat_start))?;
+    out.write_all(&offset(end - mdat_start)?.to_be_bytes())?;
+    out.seek(SeekFrom::Start(end))?;
     let timescale = fps.max(1) * 100;
     let sample_dur = 100u32;
-    let total_dur = sample_dur * frames.len() as u32;
+    let total_dur = sample_dur * frames.times.len() as u32;
 
     // mvhd
     let mut mvhd = vec![0u8; 100];
@@ -763,7 +873,7 @@ fn write_mjpeg_mp4_fallback(
     // stts
     let mut stts = vec![0u8; 16];
     stts[4..8].copy_from_slice(&1u32.to_be_bytes());
-    stts[8..12].copy_from_slice(&(frames.len() as u32).to_be_bytes());
+    stts[8..12].copy_from_slice(&(frames.times.len() as u32).to_be_bytes());
     stts[12..16].copy_from_slice(&sample_dur.to_be_bytes());
 
     // stsc (1 sample per chunk)
@@ -818,12 +928,9 @@ fn write_mjpeg_mp4_fallback(
     moov_body.extend_from_slice(&mp4_box(b"trak", &trak_body));
     let moov_box = mp4_box(b"moov", &moov_body);
 
-    let mut out = File::create(out_path)?;
-    out.write_all(&ftyp_box)?;
-    out.write_all(&mdat_box)?;
     out.write_all(&moov_box)?;
     out.sync_all()?;
-    Ok(ftyp_box.len() + mdat_box.len() + moov_box.len())
+    Ok(end as usize + moov_box.len())
 }
 
 fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
@@ -853,6 +960,39 @@ fn write_u24_le(dst: &mut [u8], val: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn segmented_export_skips_unselected_files_and_preserves_destination_on_error() {
+        let dir = std::env::temp_dir().join(format!("pxpaste-export-{}", uuid::Uuid::new_v4()));
+        let mut store =
+            RecordingSegmentStore::create(&dir, "rec-1".into(), 16, 16, 10, 10).unwrap();
+        for ts in [0, 100, 200] {
+            store
+                .push_frame(ts, &RgbaImage::new_filled(16, 16, [1, 2, 3, 255]))
+                .unwrap();
+        }
+        fs::remove_file(store.session_dir().join("frame_000000.png")).unwrap();
+        let trim = TrimRange {
+            start_ms: 200,
+            end_ms: 100,
+        };
+        let out = dir.join("out.gif");
+        let export =
+            || export_segments(&dir, store.manifest(), "gif", Some(&trim), None, &out, None);
+        let size = export().unwrap();
+        let saved = fs::read(&out).unwrap();
+        assert_eq!(saved.len(), size);
+        let mut decoder = gif::DecodeOptions::new()
+            .read_info(saved.as_slice())
+            .unwrap();
+        assert!(decoder.read_next_frame().unwrap().is_some());
+        assert!(decoder.read_next_frame().unwrap().is_some());
+        assert!(decoder.read_next_frame().unwrap().is_none());
+        fs::remove_file(store.session_dir().join("frame_000002.png")).unwrap();
+        assert!(export().is_err());
+        assert_eq!(fs::read(&out).unwrap(), saved);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn deletes_only_the_selected_recording() {

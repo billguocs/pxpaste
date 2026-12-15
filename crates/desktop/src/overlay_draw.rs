@@ -199,15 +199,15 @@ fn ellipse_path(cx: f32, cy: f32, rx: f32, ry: f32) -> canvas::Path {
 }
 
 /// Renders committed + draft annotations clipped inside the local selection rectangle.
-pub fn draw_annotations_preview<Renderer: iced::advanced::graphics::geometry::Renderer>(
+pub fn draw_annotations_preview<'a, Renderer: iced::advanced::graphics::geometry::Renderer>(
     frame: &mut canvas::Frame<Renderer>,
     snapshots: &[MonitorSnapshot],
     selection: LogicalRect,
     anchor_scale: f64,
     local_sel: Rectangle,
-    annotations: &[AnnotationObject],
+    annotations: impl IntoIterator<Item = &'a AnnotationObject>,
 ) {
-    if annotations.is_empty() || local_sel.width < 1.0 || local_sel.height < 1.0 {
+    if local_sel.width < 1.0 || local_sel.height < 1.0 {
         return;
     }
 

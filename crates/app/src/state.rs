@@ -84,7 +84,7 @@ pub struct AppState {
     pub orphan_blobs_cleaned: usize,
     pub long_shot: Mutex<Option<ActiveLongShot>>,
     pub active_recording: Mutex<Option<ActiveRecording>>,
-    pub completed_recording: Mutex<Option<CompletedRecording>>,
+    pub completed_recording: Mutex<Option<Arc<CompletedRecording>>>,
     pub encoding_preview: Mutex<Option<CachedEncodingPreview>>,
     pub ai_tasks: Mutex<AiTaskManager>,
 }

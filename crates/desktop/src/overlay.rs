@@ -573,15 +573,16 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
 
             // Render committed + draft annotations clipped inside locked selection
             if let Some(sel) = self.state.selection {
-                let mut combined = self.state.annotations.objects().to_vec();
-                if let Some(edit) = &self.state.edit {
-                    if let Some(obj) = combined.iter_mut().find(|o| o.id == edit.object.id) {
-                        obj.clone_from(&edit.object);
-                    }
-                }
-                if let Some(ref draft) = self.state.draft_annotation {
-                    combined.push(draft.clone());
-                }
+                let combined = self
+                    .state
+                    .annotations
+                    .objects()
+                    .iter()
+                    .map(|obj| match &self.state.edit {
+                        Some(edit) if obj.id == edit.object.id => &edit.object,
+                        _ => obj,
+                    })
+                    .chain(self.state.draft_annotation.iter());
                 let sel_local = self.state.logical_rect_to_local(sel, bounds);
                 draw_annotations_preview(
                     &mut ui,
@@ -589,7 +590,7 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
                     sel,
                     self.state.anchor_scale(),
                     sel_local,
-                    &combined,
+                    combined,
                 );
                 if let Some(edit) = &self.state.edit {
                     let sx =
