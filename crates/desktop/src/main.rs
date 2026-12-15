@@ -225,12 +225,7 @@ enum Message {
     OpenRecorderWith(RecordingSummary),
     Recorder(window::Id, RecorderMessage),
     RecorderPlayTick,
-    RecorderFrameReady(
-        window::Id,
-        String,
-        usize,
-        Option<iced_runtime::image::Allocation>,
-    ),
+    RecorderFrameReady(window::Id, String, usize, Option<iced_image::Handle>),
     RecorderExportPicked(String, Option<PathBuf>),
 
     // Global keyboard / lifecycle
@@ -257,6 +252,7 @@ struct DesktopApp {
     longshot_window_id: Option<window::Id>,
     longshot_starting: bool,
     recorder_window_id: Option<window::Id>,
+    recording_after_close: Option<(window::Id, LogicalRect)>,
     /// Separate mapping from persisted pin ID to active Iced `window::Id`.
     pin_windows: HashMap<String, window::Id>,
     hovered_pin_window: Option<window::Id>,
@@ -315,6 +311,7 @@ impl DesktopApp {
             longshot_window_id: None,
             longshot_starting: false,
             recorder_window_id: None,
+            recording_after_close: None,
             pin_windows: HashMap::new(),
             hovered_pin_window: None,
             live_pin_in_flight: false,
@@ -4259,18 +4256,23 @@ impl DesktopApp {
 
             // Recorder
             Message::StartRecordingRegion(region) => {
-                let close_t = self.close_overlay_window();
-                let _ = cancel_capture_session(&self.state);
-                let _ = ops::start_recording(
+                if let Some(id) = self.overlay_window_id {
+                    self.recording_after_close = Some((id, region));
+                    let _ = cancel_capture_session(&self.state);
+                    return self.close_overlay_window();
+                }
+                if let Err(error) = ops::start_recording(
                     &self.state,
                     region,
                     30,
                     false,
                     false,
                     InputOverlayConfig::default(),
-                );
+                ) {
+                    warn!(%error,"start recording failed");
+                }
                 self.refresh_open_dashboard();
-                close_t
+                Task::none()
             }
             Message::StopRecordingNow => match ops::stop_recording(&self.state) {
                 Ok(summary) => {
@@ -4386,37 +4388,30 @@ impl DesktopApp {
                     return Task::none();
                 }
                 let sid = rv.summary.session_id.clone();
-                let handle = if rv.apply_overlays && rv.summary.input_event_count > 0 {
-                    let Ok(img) = ops::get_recording_frame(&self.state, next, true) else {
-                        return Task::none();
-                    };
-                    iced_image::Handle::from_rgba(img.width, img.height, img.pixels)
-                } else {
-                    iced_image::Handle::from_path(
-                        self.state
-                            .recordings_dir
-                            .join(&sid)
-                            .join(format!("frame_{next:06}.png")),
-                    )
-                };
                 rv.pending_frame = Some(next);
-                iced_runtime::image::allocate(handle).map(move |result| {
-                    Message::RecorderFrameReady(wid, sid.clone(), next, result.ok())
-                })
+                let state = Arc::clone(&self.state);
+                let overlays = rv.apply_overlays;
+                // Decode off the UI thread. Keep one request in flight and retain the
+                // current texture until a complete RGBA frame is available.
+                Task::perform(
+                    async move {
+                        ops::get_recording_frame(&state, next, overlays)
+                            .ok()
+                            .map(|img| {
+                                iced_image::Handle::from_rgba(img.width, img.height, img.pixels)
+                            })
+                    },
+                    move |frame| Message::RecorderFrameReady(wid, sid.clone(), next, frame),
+                )
             }
-            Message::RecorderFrameReady(wid, sid, idx, allocation) => {
+            Message::RecorderFrameReady(wid, sid, idx, frame) => {
                 if let Some(WindowKind::Recorder(rv)) = self.windows.get_mut(&wid) {
                     if rv.summary.session_id == sid && rv.pending_frame == Some(idx) {
                         rv.pending_frame = None;
                         if rv.playing {
-                            if let Some(ready) = allocation {
+                            if let Some(ready) = frame {
                                 rv.current_idx = idx;
-                                rv.frame_handle = Some(ready.handle().clone());
-                                rv.allocation = Some(ready);
-                            } else if let Ok(img) =
-                                ops::get_recording_frame(&self.state, idx, rv.apply_overlays)
-                            {
-                                rv.set_frame(idx, img);
+                                rv.previous_frame = rv.frame_handle.replace(ready);
                             }
                         }
                     }
@@ -4554,6 +4549,12 @@ impl DesktopApp {
             }
 
             Message::WindowClosed(win_id) => {
+                if let Some((id, region)) = self.recording_after_close {
+                    if id == win_id {
+                        self.recording_after_close = None;
+                        return self.update(Message::StartRecordingRegion(region));
+                    }
+                }
                 self.clear_hovered_pin_if(win_id);
                 let removed = self.windows.remove(&win_id);
                 if self.overlay_window_id == Some(win_id) {

@@ -28,7 +28,7 @@ pub struct RecorderViewState {
     play_start: std::time::Instant,
     play_offset: u64,
     pub pending_frame: Option<usize>,
-    pub allocation: Option<iced_runtime::image::Allocation>,
+    pub previous_frame: Option<iced_image::Handle>,
     pub apply_overlays: bool,
     pub frame_handle: Option<iced_image::Handle>,
     pub export_status: String,
@@ -53,7 +53,7 @@ impl RecorderViewState {
             play_start: std::time::Instant::now(),
             play_offset: 0,
             pending_frame: None,
-            allocation: None,
+            previous_frame: None,
             apply_overlays: true,
             frame_handle: handle,
             export_status: String::new(),
@@ -62,7 +62,7 @@ impl RecorderViewState {
 
     pub fn set_frame(&mut self, idx: usize, img: RgbaImage) {
         self.pending_frame = None;
-        self.allocation = None;
+        self.previous_frame = self.frame_handle.take();
         self.current_idx = idx;
         self.frame_handle = Some(iced_image::Handle::from_rgba(
             img.width, img.height, img.pixels,
@@ -148,10 +148,19 @@ pub fn view_recorder(state: &RecorderViewState) -> Element<'_, RecorderMessage> 
     .align_y(Alignment::Center);
 
     let frame_view: Element<'_, RecorderMessage> = if let Some(ref handle) = state.frame_handle {
-        iced_image::Image::new(handle.clone())
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        let image = |h: &iced_image::Handle| {
+            iced_image::Image::new(h.clone())
+                .width(Length::Fill)
+                .height(Length::Fill)
+        };
+        if let Some(previous) = &state.previous_frame {
+            iced::widget::stack![image(previous), image(handle)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            image(handle).into()
+        }
     } else {
         text(tr(lang, "正在加载帧...", "Loading frame..."))
             .style(|theme: &Theme| text::Style {
