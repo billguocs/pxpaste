@@ -64,7 +64,8 @@ jobs:
           }
       - name: Verify Windows installers can replace a running PxPaste
         run: |
-          $installedApp = Join-Path $env:LOCALAPPDATA 'Programs/PxPaste/pxpaste.exe'
+          $customDir = Join-Path $env:LOCALAPPDATA 'PxPaste Test Folder'
+          $installedApp = Join-Path $customDir 'pxpaste.exe'
           $msi = (Get-Item dist/*.msi).FullName
           $nsis = (Get-Item dist/*-setup.exe).FullName
 
@@ -86,10 +87,10 @@ jobs:
             }
           }
 
-          Invoke-Installer msiexec.exe "/i `"$msi`" /qn /norestart"
+          Invoke-Installer msiexec.exe "/i `"$msi`" INSTALLFOLDER=`"$customDir`" /qn /norestart"
           Test-Reinstall msiexec.exe "/i `"$msi`" REINSTALL=ALL REINSTALLMODE=amus /qn /norestart"
           Invoke-Installer msiexec.exe "/x `"$msi`" /qn /norestart"
-          Invoke-Installer $nsis '/S'
+          Invoke-Installer $nsis "/S /D=$customDir"
           Test-Reinstall $nsis '/S'
       - uses: actions/upload-artifact@v4
         with:

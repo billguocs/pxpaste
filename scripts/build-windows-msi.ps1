@@ -109,6 +109,8 @@ try {
     New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
     Copy-Item -LiteralPath $exeSource -Destination $stagedExe -Force
 
+    & (Join-Path $PSScriptRoot 'build-windows-helper.ps1') -StageDir $stageDir
+    $helper = Join-Path $stageDir 'ClosePxPaste.exe'
     $thumbprint = $null
     if ($SelfSign) {
         Write-Host '[Sign] Preparing local self-signed Authenticode certificate...'
@@ -121,6 +123,7 @@ try {
         $thumbprint = $cfg.thumbprint
         Write-Host '[Sign] Signing staged pxpaste.exe before MSI packaging...'
         Sign-Artifact -FilePath $stagedExe -Thumbprint $thumbprint
+        Sign-Artifact -FilePath $helper -Thumbprint $thumbprint
     }
 
     Write-Host "[3/3] Building native MSI installer $msiPath..."
@@ -130,6 +133,7 @@ try {
     & $wix build `
         -arch x64 `
         -d "AppVersion=$version" `
+        -d "HelperSource=$helper" `
         -d "ExeSource=$stagedExe" `
         -d "IconSource=$iconPath" `
         -o $msiPath `

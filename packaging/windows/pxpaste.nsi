@@ -19,7 +19,6 @@ OutFile "${OUT_FILE}"
 Unicode True
 RequestExecutionLevel user
 InstallDir "$LOCALAPPDATA\Programs\PxPaste"
-InstallDirRegKey HKCU "Software\PxPaste" "InstallDir"
 SetCompressor /SOLID lzma
 
 !define MUI_ICON "${ICON_SOURCE}"
@@ -39,15 +38,41 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
+Function .onInit
+  ; Preserve an explicit /D override. Check both installer families.
+  StrCmp $INSTDIR "$LOCALAPPDATA\Programs\PxPaste" 0 done
+  ReadRegStr $0 HKCU "Software\PxPaste" "InstallDir"
+  IfFileExists "$0\pxpaste.exe" found
+  SetRegView 64
+  ReadRegStr $0 HKCU "Software\PxPaste\Install" "InstallDir"
+  SetRegView lastused
+  IfFileExists "$0\pxpaste.exe" found
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PxPaste" "InstallLocation"
+  IfFileExists "$0\pxpaste.exe" found done
+found:
+  StrCpy $INSTDIR "$0"
+done:
+FunctionEnd
+
+!macro UnlockApp
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\ClosePxPaste.exe" "${HELPER_SOURCE}"
+retry:
+  ClearErrors
+  ExecWait '"$PLUGINSDIR\ClosePxPaste.exe" "$INSTDIR\pxpaste.exe"' $0
+  IfErrors failed
+  StrCmp $0 0 unlocked
+failed:
+  MessageBox MB_RETRYCANCEL|MB_ICONSTOP "Cannot update $INSTDIR\pxpaste.exe. Close PxPaste or restart setup as administrator." /SD IDCANCEL IDRETRY retry
+  SetErrorLevel 1
+  Abort
+unlocked:
+!macroend
+
 Section "PxPaste" SecMain
   SectionIn RO
 
-  ; Stop the tray process before overwriting its executable.
-  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM pxpaste.exe'
-  Pop $0
-  ${If} $0 == 0
-    Sleep 400
-  ${EndIf}
+  !insertmacro UnlockApp
 
   SetOutPath "$INSTDIR"
   File "/oname=pxpaste.exe" "${EXE_SOURCE}"
@@ -57,6 +82,7 @@ Section "PxPaste" SecMain
   WriteRegStr HKCU "Software\PxPaste" "Version" "${APP_VERSION}"
 
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PxPaste" "DisplayName" "PxPaste"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PxPaste" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PxPaste" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PxPaste" "Publisher" "PxPaste Contributors"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PxPaste" "DisplayIcon" "$INSTDIR\icon.ico"
@@ -73,10 +99,7 @@ Section "PxPaste" SecMain
 SectionEnd
 
 Section "Uninstall"
-  nsExec::ExecToStack 'taskkill /IM pxpaste.exe /T'
-  Pop $0
-  Pop $1
-  Sleep 300
+  !insertmacro UnlockApp
 
   Delete "$DESKTOP\PxPaste.lnk"
   Delete "$SMPROGRAMS\PxPaste\PxPaste.lnk"
@@ -89,5 +112,7 @@ Section "Uninstall"
   RMDir "$INSTDIR"
 
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PxPaste"
-  DeleteRegKey HKCU "Software\PxPaste"
+  DeleteRegValue HKCU "Software\PxPaste" "InstallDir"
+  DeleteRegValue HKCU "Software\PxPaste" "Version"
+  DeleteRegKey /ifempty HKCU "Software\PxPaste"
 SectionEnd

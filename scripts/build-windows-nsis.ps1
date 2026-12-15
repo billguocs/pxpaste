@@ -89,6 +89,8 @@ try {
     New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
     Copy-Item -LiteralPath $exePath -Destination $stagedExe -Force
 
+    & (Join-Path $PSScriptRoot 'build-windows-helper.ps1') -StageDir $stageDir
+    $helper = Join-Path $stageDir 'ClosePxPaste.exe'
     $thumbprint = $null
     if ($SelfSign) {
         Write-Host '[Sign] Preparing local self-signed Authenticode certificate...'
@@ -101,11 +103,13 @@ try {
         $thumbprint = $cfg.thumbprint
         Write-Host '[Sign] Signing staged pxpaste.exe...'
         Sign-Artifact -FilePath $stagedExe -Thumbprint $thumbprint
+        Sign-Artifact -FilePath $helper -Thumbprint $thumbprint
     }
 
     Write-Host "[3/3] Packaging $outFile..."
     & $makensis `
         "/DAPP_VERSION=$version" `
+        "/DHELPER_SOURCE=$helper" `
         "/DEXE_SOURCE=$stagedExe" `
         "/DICON_SOURCE=$iconPath" `
         "/DOUT_FILE=$outFile" `

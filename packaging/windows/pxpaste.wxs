@@ -19,14 +19,24 @@
     <Property Id="ARPHELPLINK" Value="https://github.com/billguocs/pxpaste" />
     <Property Id="ARPNOREPAIR" Value="yes" Secure="yes" />
 
-    <StandardDirectory Id="SystemFolder" />
-    <!-- Unlock the executable before Windows Installer checks for files in use. -->
+    <Property Id="PREVIOUSMSIDIR" Secure="yes">
+      <RegistrySearch Id="PreviousMsi" Root="HKCU" Key="Software\PxPaste\Install" Name="InstallDir" Type="directory" />
+    </Property>
+    <Property Id="PREVIOUSNSISDIR" Secure="yes">
+      <RegistrySearch Id="PreviousNsis" Root="HKCU" Key="Software\PxPaste" Name="InstallDir" Type="directory" Bitness="always32" />
+    </Property>
+    <SetProperty Id="INSTALLFOLDER" Action="UsePreviousMsi" Value="[PREVIOUSMSIDIR]"
+      Before="CostFinalize" Condition="NOT INSTALLFOLDER AND PREVIOUSMSIDIR" />
+    <SetProperty Id="INSTALLFOLDER" Action="UsePreviousNsis" Value="[PREVIOUSNSISDIR]"
+      Before="CostFinalize" Condition="NOT INSTALLFOLDER AND NOT PREVIOUSMSIDIR AND PREVIOUSNSISDIR" />
+
+    <Binary Id="CloseHelper" SourceFile="$(var.HelperSource)" />
     <CustomAction Id="StopPxPaste"
-      Directory="SystemFolder"
-      ExeCommand='"[SystemFolder]taskkill.exe" /F /IM pxpaste.exe'
-      Return="ignore" />
+      BinaryRef="CloseHelper"
+      ExeCommand='"[INSTALLFOLDER]pxpaste.exe"'
+      Return="check" />
     <InstallExecuteSequence>
-      <Custom Action="StopPxPaste" Before="InstallValidate" Condition="NOT Installed OR REINSTALL" />
+      <Custom Action="StopPxPaste" Before="InstallValidate" Condition="NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
 
     <StandardDirectory Id="LocalAppDataFolder">
