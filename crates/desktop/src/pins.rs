@@ -65,7 +65,6 @@ pub struct PinViewState {
     pub hovered: bool,
     pub groups: Vec<PinGroup>,
     pub image_handle: Option<iced_image::Handle>,
-    pub last_frame_sig: Option<(u32, u32, u64)>,
     pub source_width: u32,
     pub source_height: u32,
     pub annotating: bool,
@@ -95,21 +94,14 @@ impl PinViewState {
         language: String,
         is_light: bool,
     ) -> Self {
-        let (sw, sh, handle, sig) = if let Some(img) = initial_image {
+        let (sw, sh, handle) = if let Some(img) = initial_image {
             let w = img.width;
             let h = img.height;
-            let sig = Some((w, h, fast_frame_hash(&img.pixels)));
-            (
-                w,
-                h,
-                Some(iced_image::Handle::from_rgba(w, h, img.pixels)),
-                sig,
-            )
+            (w, h, Some(iced_image::Handle::from_rgba(w, h, img.pixels)))
         } else {
             (
                 pin.base_width.round().max(1.0) as u32,
                 pin.base_height.round().max(1.0) as u32,
-                None,
                 None,
             )
         };
@@ -121,7 +113,6 @@ impl PinViewState {
             hovered: false,
             groups,
             image_handle: handle,
-            last_frame_sig: sig,
             source_width: sw,
             source_height: sh,
             annotating: false,
@@ -159,29 +150,9 @@ impl PinViewState {
     pub fn set_image(&mut self, img: RgbaImage) {
         self.source_width = img.width;
         self.source_height = img.height;
-        self.last_frame_sig = Some((img.width, img.height, fast_frame_hash(&img.pixels)));
         self.image_handle = Some(iced_image::Handle::from_rgba(
             img.width, img.height, img.pixels,
         ));
-    }
-
-    /// Updates a live-window pin frame while rejecting transient blank DWM glitch frames
-    /// and skipping GPU texture re-uploads when pixel content is unchanged (prevents flicker).
-    pub fn set_live_frame(&mut self, img: RgbaImage) -> bool {
-        if self.image_handle.is_some() && is_frame_all_black(&img.pixels) {
-            return false;
-        }
-        let sig = (img.width, img.height, fast_frame_hash(&img.pixels));
-        if self.last_frame_sig == Some(sig) {
-            return false;
-        }
-        self.source_width = img.width;
-        self.source_height = img.height;
-        self.last_frame_sig = Some(sig);
-        self.image_handle = Some(iced_image::Handle::from_rgba(
-            img.width, img.height, img.pixels,
-        ));
-        true
     }
 
     pub fn show_hud(&mut self, msg: impl Into<String>) {
@@ -869,39 +840,26 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
         .into()
 }
 
-fn fast_frame_hash(pixels: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    // Sample ~2,048 evenly spaced 4-byte pixels for <0.02ms frame change detection.
-    let total_px = pixels.len() / 4;
-    let step = (total_px / 2048).max(1) * 4;
-    let mut idx = 0usize;
-    while idx + 3 < pixels.len() {
-        let word = u32::from_le_bytes([
-            pixels[idx],
-            pixels[idx + 1],
-            pixels[idx + 2],
-            pixels[idx + 3],
-        ]);
-        h ^= word as u64;
-        h = h.wrapping_mul(0x100000001b3);
-        idx += step;
-    }
-    h ^ (pixels.len() as u64)
+pub fn same_frame(previous: Option<&iced_image::Handle>, img: &RgbaImage) -> bool {
+    let Some(iced_image::Handle::Rgba {
+        width,
+        height,
+        pixels,
+        ..
+    }) = previous
+    else {
+        return false;
+    };
+    *width == img.width && *height == img.height && pixels.as_ref() == img.pixels.as_slice()
 }
 
-fn is_frame_all_black(pixels: &[u8]) -> bool {
+pub fn is_frame_all_black(pixels: &[u8]) -> bool {
     if pixels.is_empty() {
         return true;
     }
-    let step = ((pixels.len() / 4) / 256).max(1) * 4;
-    let mut idx = 0usize;
-    while idx + 2 < pixels.len() {
-        if pixels[idx] > 2 || pixels[idx + 1] > 2 || pixels[idx + 2] > 2 {
-            return false;
-        }
-        idx += step;
-    }
-    true
+    pixels
+        .chunks_exact(4)
+        .all(|p| p[0] <= 2 && p[1] <= 2 && p[2] <= 2)
 }
 
 fn wrap_card_events<'a>(inner: Element<'a, PinMessage>) -> Element<'a, PinMessage> {
@@ -1022,6 +980,16 @@ fn menu_btn<'a>(
 mod tests {
     use super::menu_offset;
 
+    #[test]
+    fn small_changes_in_live_frames_are_visible() {
+        let mut img = super::RgbaImage::new_filled(128, 128, [0, 0, 0, 255]);
+        let handle = super::iced_image::Handle::from_rgba(128, 128, img.pixels.clone());
+        assert!(super::same_frame(Some(&handle), &img));
+        assert!(super::is_frame_all_black(&img.pixels));
+        img.pixels[4] = 255;
+        assert!(!super::same_frame(Some(&handle), &img));
+        assert!(!super::is_frame_all_black(&img.pixels));
+    }
     #[test]
     fn pin_menu_stays_inside_window() {
         assert_eq!(menu_offset(599.0, 256.0, 600.0), 340.0);

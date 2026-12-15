@@ -111,6 +111,9 @@ pub trait PlatformBackend: Send + Sync {
     /// M4: Captures a live frame of a specific OS window handle (even if partially occluded).
     /// Returns `Ok(None)` when the source window has been closed or destroyed.
     fn capture_window_frame(&self, window_id: u64) -> PlatformResult<Option<RgbaImage>>;
+    fn record_region_frame(&self, region: LogicalRect) -> PlatformResult<RgbaImage> {
+        self.capture_logical_region(region)
+    }
     fn record_window_frame(&self, id: u64) -> PlatformResult<Option<RgbaImage>> {
         self.capture_window_frame(id)
     }

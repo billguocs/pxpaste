@@ -32,8 +32,7 @@ pub struct ActiveRecording {
     pub stop_flag: Arc<AtomicBool>,
     pub input_cfg: InputOverlayConfig,
     pub input_events: Arc<Mutex<Vec<InputOverlayEvent>>>,
-    pub store: Arc<Mutex<RecordingSegmentStore>>,
-    pub capture_thread: Option<JoinHandle<()>>,
+    pub capture_thread: JoinHandle<RecordingSegmentStore>,
     #[cfg(target_os = "windows")]
     pub audio_handle: Option<pxpaste_platform::AudioCaptureHandle>,
 }

@@ -190,8 +190,7 @@ enum Message {
     PinFromClipboard,
     RestoreLastClosedPin,
     ToggleGroupVisibility,
-    LivePinTick,
-    LivePinFramesReady(Vec<(window::Id, Result<Option<RgbaImage>, String>)>),
+    LiveFrame(ops::LiveSource, Option<iced_image::Handle>),
 
     // Dock
     ToggleDock,
@@ -261,7 +260,6 @@ struct DesktopApp {
     /// Separate mapping from persisted pin ID to active Iced `window::Id`.
     pin_windows: HashMap<String, window::Id>,
     hovered_pin_window: Option<window::Id>,
-    live_pin_in_flight: bool,
     committing: bool,
     capture_copy_feedback_at: Option<Instant>,
 }
@@ -320,7 +318,6 @@ impl DesktopApp {
             recording_after_close: None,
             pin_windows: HashMap::new(),
             hovered_pin_window: None,
-            live_pin_in_flight: false,
             committing: false,
             capture_copy_feedback_at: None,
         };
@@ -428,13 +425,17 @@ impl DesktopApp {
             }));
         }
 
-        // Live window pin refresh timer (only runs when a live pin is open -> 0% idle CPU!)
-        let has_live_pin = self
-            .windows
-            .values()
-            .any(|wk| matches!(wk, WindowKind::Pin(p) if p.is_live_window()));
-        if has_live_pin {
-            subs.push(time::every(Duration::from_millis(160)).map(|_| Message::LivePinTick));
+        let mut sources = HashSet::new();
+        for kind in self.windows.values() {
+            if let WindowKind::Pin(p) = kind {
+                if p.is_live_window() {
+                    if let Some(src) = ops::LiveSource::from_content(&p.pin.content) {
+                        if sources.insert(src) {
+                            subs.push(Subscription::run_with(src, live_frames));
+                        }
+                    }
+                }
+            }
         }
 
         // Longshot auto-scroll timer
@@ -496,15 +497,21 @@ impl DesktopApp {
     }
 
     fn open_pin_window(&mut self, pin: PinItem) -> Task<Message> {
+        self.open_pin_with_frame(pin, None)
+    }
+    fn open_pin_with_frame(&mut self, pin: PinItem, first: Option<RgbaImage>) -> Task<Message> {
         if let Some(&existing_id) = self.pin_windows.get(&pin.id) {
             return window::gain_focus(existing_id);
         }
 
         let initial_img = match &pin.content {
             PinContent::Image { .. } => ops::get_pin_composited_image(&self.state, &pin.id).ok(),
-            PinContent::LiveWindow { .. } => ops::capture_live_pin_frame(&self.state, &pin.id)
-                .ok()
-                .flatten(),
+            PinContent::LiveWindow { .. } => first.or_else(|| {
+                ops::LiveSource::from_content(&pin.content)?
+                    .capture(self.state.platform.as_ref())
+                    .ok()
+                    .flatten()
+            }),
             _ => None,
         };
         if initial_img.is_none()
@@ -2874,8 +2881,8 @@ impl DesktopApp {
             DashboardMessage::StopRecording => self.update(Message::StopRecordingNow),
             DashboardMessage::PinLiveWindow(wid, title) => {
                 match ops::pin_live_window(&self.state, wid, title) {
-                    Ok(pin) => {
-                        let t = self.open_pin_window(pin);
+                    Ok((pin, frame)) => {
+                        let t = self.open_pin_with_frame(pin, Some(frame));
                         self.refresh_open_dashboard();
                         t
                     }
@@ -3939,66 +3946,33 @@ impl DesktopApp {
                 self.refresh_open_dashboard();
                 Task::batch(tasks)
             }
-            Message::LivePinTick => {
-                if self.live_pin_in_flight {
-                    return Task::none();
-                }
-                let live_ids: Vec<(window::Id, String)> = self
-                    .windows
-                    .iter()
-                    .filter_map(|(&wid, wk)| match wk {
-                        WindowKind::Pin(p) if p.is_live_window() => Some((wid, p.pin.id.clone())),
-                        _ => None,
-                    })
-                    .collect();
-                if live_ids.is_empty() {
-                    return Task::none();
-                }
-                self.live_pin_in_flight = true;
-                let app_state = Arc::clone(&self.state);
-                Task::perform(
-                    async move {
-                        let (tx, rx) = iced::futures::channel::oneshot::channel();
-                        std::thread::spawn(move || {
-                            let results = live_ids
-                                .into_iter()
-                                .map(|(wid, pid)| {
-                                    (wid, ops::capture_live_pin_frame(&app_state, &pid))
-                                })
-                                .collect();
-                            let _ = tx.send(results);
-                        });
-                        rx.await.unwrap_or_default()
-                    },
-                    Message::LivePinFramesReady,
-                )
-            }
-            Message::LivePinFramesReady(results) => {
-                self.live_pin_in_flight = false;
+            Message::LiveFrame(source, frame) => {
                 let mut resizes = Vec::new();
-                for (wid, res) in results {
-                    match res {
-                        Ok(Some(img)) => {
-                            if let Some(WindowKind::Pin(pv)) = self.windows.get_mut(&wid) {
-                                let previous = pv.display_size();
-                                if pv.set_live_frame(img) && pv.display_size() != previous {
-                                    resizes.push(window::resize(wid, pv.display_size()));
-                                }
-                            }
+                for (&wid, kind) in &mut self.windows {
+                    let WindowKind::Pin(pv) = kind else { continue };
+                    if !pv.is_live_window()
+                        || ops::LiveSource::from_content(&pv.pin.content) != Some(source)
+                    {
+                        continue;
+                    }
+                    if let Some(iced_image::Handle::Rgba { width, height, .. }) = &frame {
+                        let previous = pv.display_size();
+                        pv.source_width = *width;
+                        pv.source_height = *height;
+                        pv.image_handle = frame.clone();
+                        if previous != pv.display_size() {
+                            resizes.push(window::resize(wid, pv.display_size()));
                         }
-                        Ok(None) => {
-                            if let Some(WindowKind::Pin(pv)) = self.windows.get_mut(&wid) {
-                                pv.source_closed = true;
-                                let msg = tr(
-                                    &pv.language,
-                                    "源窗口已关闭（画面已冻结）",
-                                    "Source window closed (frozen)",
-                                )
-                                .to_string();
-                                pv.show_hud(msg);
-                            }
-                        }
-                        Err(_) => {}
+                    } else {
+                        pv.source_closed = true;
+                        pv.show_hud(
+                            tr(
+                                &pv.language,
+                                "源窗口已关闭（画面已冻结）",
+                                "Source window closed (frozen)",
+                            )
+                            .to_string(),
+                        );
                     }
                 }
                 Task::batch(resizes)
@@ -4415,8 +4389,7 @@ impl DesktopApp {
                     .active_recording
                     .lock()
                     .as_ref()
-                    .and_then(|r| r.capture_thread.as_ref())
-                    .is_some_and(|t| t.is_finished());
+                    .is_some_and(|r| r.capture_thread.is_finished());
                 if finished {
                     return self.update(Message::StopRecordingNow);
                 }
@@ -5208,6 +5181,54 @@ fn native_signal_stream() -> impl iced::futures::Stream<Item = NativeSignal> {
         }
         std::future::pending::<()>().await;
     })
+}
+
+// One bounded stream per source. Dropping the last pin disconnects its worker.
+fn live_frames(source: &ops::LiveSource) -> mpsc::Receiver<Message> {
+    let source = *source;
+    let (mut tx, rx) = mpsc::channel(0);
+    std::thread::spawn(move || {
+        let backend = pxpaste_platform::create_platform_backend();
+        let interval = Duration::from_secs_f64(1.0 / f64::from(source.fps));
+        let mut previous = None;
+        let mut idle = 0u8;
+        while !tx.is_closed() {
+            let start = Instant::now();
+            match source.capture(backend.as_ref()) {
+                Ok(Some(img)) => {
+                    let same = pins::same_frame(previous.as_ref(), &img);
+                    if same || pins::is_frame_all_black(&img.pixels) {
+                        idle = idle.saturating_add(1);
+                    } else {
+                        idle = 0;
+                        let handle =
+                            iced_image::Handle::from_rgba(img.width, img.height, img.pixels);
+                        if tx
+                            .try_send(Message::LiveFrame(source, Some(handle.clone())))
+                            .is_ok()
+                        {
+                            previous = Some(handle);
+                        }
+                    }
+                }
+                Ok(None) => {
+                    if tx.try_send(Message::LiveFrame(source, None)).is_ok() {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    idle = idle.saturating_add(1);
+                }
+            }
+            let delay = if idle >= 8 {
+                interval.max(Duration::from_millis(200))
+            } else {
+                interval
+            };
+            std::thread::sleep(delay.saturating_sub(start.elapsed()));
+        }
+    });
+    rx
 }
 
 async fn scan_barcodes_in_background(

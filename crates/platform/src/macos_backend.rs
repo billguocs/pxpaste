@@ -242,6 +242,27 @@ impl PlatformBackend for MacOsBackend {
         None
     }
 
+    fn record_region_frame(&self, region: LogicalRect) -> PlatformResult<RgbaImage> {
+        use core_graphics::{
+            geometry::{CGRect, CGSize},
+            window as cg,
+        };
+        // Quartz accepts global screen points. Avoid capturing every display on each tick.
+        let rect = CGRect::new(
+            &CGPoint::new(region.x, region.y),
+            &CGSize::new(region.width, region.height),
+        );
+        if let Some(image) = cg::create_image(
+            rect,
+            cg::kCGWindowListOptionOnScreenOnly,
+            0,
+            cg::kCGWindowImageShouldBeOpaque,
+        ) {
+            return Ok(window_pixels(&image));
+        }
+        self.capture_logical_region(region)
+    }
+
     fn capture_window_frame(&self, window_id: u64) -> PlatformResult<Option<RgbaImage>> {
         use core_graphics::{geometry::CGRect, window as cg};
         extern "C" {

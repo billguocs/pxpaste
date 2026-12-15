@@ -121,10 +121,15 @@ impl RecordingSegmentStore {
         if self.manifest.frame_files.len() >= self.max_frames {
             return Ok(false);
         }
-        let idx = self.manifest.frame_files.len();
+        let name = Self::write_png(&self.session_dir, self.manifest.frame_files.len(), img)?;
+        self.commit_frame(timestamp_ms, name)?;
+        Ok(true)
+    }
+
+    fn write_png(dir: &Path, idx: usize, img: &RgbaImage) -> MediaResult<String> {
         let file_name = format!("frame_{idx:06}.png");
         use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-        let file = File::create(self.session_dir.join(&file_name))?;
+        let file = File::create(dir.join(&file_name))?;
         let mut writer = std::io::BufWriter::new(file);
         PngEncoder::new_with_quality(&mut writer, CompressionType::Fast, FilterType::Sub)
             .write_image(
@@ -135,11 +140,70 @@ impl RecordingSegmentStore {
             )
             .map_err(|e| MediaError::Encode(e.to_string()))?;
         writer.flush()?;
+        Ok(file_name)
+    }
+
+    fn commit_frame(&mut self, timestamp_ms: u64, file_name: String) -> MediaResult<()> {
+        let idx = self.manifest.frame_files.len();
         self.manifest.frame_files.push((timestamp_ms, file_name));
         if idx.is_multiple_of(10) {
             self.flush_manifest()?;
         }
-        Ok(true)
+        Ok(())
+    }
+
+    /// Overlap capture and PNG writes. Each worker owns at most one pending frame.
+    /// Publish completed files in capture order, including the tail on normal stop.
+    pub fn write_stream(
+        &mut self,
+        frames: impl Iterator<Item = (u64, RgbaImage)>,
+    ) -> MediaResult<()> {
+        use std::sync::mpsc;
+        let first = self.manifest.frame_files.len();
+        let count = std::thread::available_parallelism().map_or(1, |n| n.get().min(2));
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in 0..count {
+                let (tx, rx) = mpsc::sync_channel::<(usize, u64, RgbaImage)>(1);
+                let (done, results) = mpsc::channel();
+                let dir = self.session_dir.clone();
+                scope.spawn(move || {
+                    for (idx, ts, img) in rx {
+                        let result = Self::write_png(&dir, idx, &img);
+                        if done.send((ts, result)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                workers.push((tx, results));
+            }
+            let mut submitted = 0;
+            let mut completed = 0;
+            let remaining = self.max_frames - first;
+            let mut finish = |slot: usize| -> MediaResult<()> {
+                let (ts, result) = workers[slot]
+                    .1
+                    .recv()
+                    .map_err(|e| MediaError::Encode(e.to_string()))?;
+                self.commit_frame(ts, result?)
+            };
+            for (ts, img) in frames.take(remaining) {
+                let slot = submitted % count;
+                if submitted >= count {
+                    finish(slot)?;
+                    completed += 1;
+                }
+                workers[slot]
+                    .0
+                    .send((first + submitted, ts, img))
+                    .map_err(|e| MediaError::Encode(e.to_string()))?;
+                submitted += 1;
+            }
+            for i in completed..submitted {
+                finish(i % count)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn set_audio_wav(&mut self, wav_file_name: String) -> MediaResult<()> {
@@ -961,6 +1025,31 @@ fn write_u24_le(dst: &mut [u8], val: u32) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn stream_preserves_order_and_drains_pending_frames() {
+        let dir = std::env::temp_dir().join(format!("pxpaste-stream-{}", uuid::Uuid::new_v4()));
+        for limit in [2, 3, 8] {
+            let mut store =
+                RecordingSegmentStore::create(&dir, format!("rec-{limit}"), 16, 16, 30, limit)
+                    .unwrap();
+            store
+                .push_frame(0, &RgbaImage::new_filled(16, 16, [0, 0, 0, 255]))
+                .unwrap();
+            store
+                .write_stream(
+                    (1..10).map(|i| (i * 33, RgbaImage::new_filled(16, 16, [i as u8, 1, 2, 255]))),
+                )
+                .unwrap();
+            store.mark_completed().unwrap();
+            let frames = RecordingSegmentStore::load_frames(&dir, store.manifest()).unwrap();
+            assert_eq!(frames.len(), limit);
+            for (i, frame) in frames.iter().enumerate() {
+                assert_eq!(frame.timestamp_ms, i as u64 * 33);
+                assert_eq!(frame.image.pixels[0], i as u8);
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn segmented_export_skips_unselected_files_and_preserves_destination_on_error() {
         let dir = std::env::temp_dir().join(format!("pxpaste-export-{}", uuid::Uuid::new_v4()));

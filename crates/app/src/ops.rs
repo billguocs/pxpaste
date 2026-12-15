@@ -271,7 +271,11 @@ pub fn pin_formula(state: &AppState, latex: String) -> Result<PinItem, String> {
     Ok(pin)
 }
 
-pub fn pin_live_window(state: &AppState, window_id: u64, title: String) -> Result<PinItem, String> {
+pub fn pin_live_window(
+    state: &AppState,
+    window_id: u64,
+    title: String,
+) -> Result<(PinItem, RgbaImage), String> {
     let frame = state
         .platform
         .capture_window_frame(window_id)
@@ -300,55 +304,83 @@ pub fn pin_live_window(state: &AppState, window_id: u64, title: String) -> Resul
         .lock()
         .upsert_pin(&pin)
         .map_err(|e| e.to_string())?;
-    Ok(pin)
+    Ok((pin, frame))
 }
 
-pub fn capture_live_pin_frame(state: &AppState, pin_id: &str) -> Result<Option<RgbaImage>, String> {
-    let pin = state
-        .storage
-        .lock()
-        .get_pin(pin_id)
-        .map_err(|e| e.to_string())?;
-    let PinContent::LiveWindow {
-        window_id,
-        crop_x,
-        crop_y,
-        crop_w,
-        crop_h,
-        ..
-    } = pin.content
-    else {
-        return Err("pin is not a live window pin".into());
-    };
-    let Some(frame) = state
-        .platform
-        .capture_window_frame(window_id)
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(None);
-    };
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LiveSource {
+    window_id: u64,
+    crop_x: i32,
+    crop_y: i32,
+    crop_w: u32,
+    crop_h: u32,
+    pub fps: u8,
+}
 
-    let cx = crop_x.max(0) as u32;
-    let cy = crop_y.max(0) as u32;
-    if cx == 0
-        && cy == 0
-        && ((crop_w == 0 && crop_h == 0) || (crop_w >= frame.width && crop_h >= frame.height))
-    {
-        return Ok(Some(frame));
+impl LiveSource {
+    pub fn from_content(content: &PinContent) -> Option<Self> {
+        let PinContent::LiveWindow {
+            window_id,
+            crop_x,
+            crop_y,
+            crop_w,
+            crop_h,
+            fps,
+            ..
+        } = *content
+        else {
+            return None;
+        };
+        Some(Self {
+            window_id,
+            crop_x,
+            crop_y,
+            crop_w,
+            crop_h,
+            fps: fps.clamp(1, 30),
+        })
     }
-    if cx >= frame.width || cy >= frame.height {
-        return Ok(None);
+    pub fn capture(
+        self,
+        backend: &dyn pxpaste_platform::PlatformBackend,
+    ) -> Result<Option<RgbaImage>, String> {
+        let Self {
+            window_id,
+            crop_x,
+            crop_y,
+            crop_w,
+            crop_h,
+            ..
+        } = self;
+        let Some(frame) = backend
+            .capture_window_frame(window_id)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+
+        let cx = crop_x.max(0) as u32;
+        let cy = crop_y.max(0) as u32;
+        if cx == 0
+            && cy == 0
+            && ((crop_w == 0 && crop_h == 0) || (crop_w >= frame.width && crop_h >= frame.height))
+        {
+            return Ok(Some(frame));
+        }
+        if cx >= frame.width || cy >= frame.height {
+            return Ok(None);
+        }
+        let cw = crop_w.min(frame.width.saturating_sub(cx)).max(1);
+        let ch = crop_h.min(frame.height.saturating_sub(cy)).max(1);
+        let mut pixels = vec![0u8; (cw as usize) * (ch as usize) * 4];
+        for row in 0..ch {
+            let src_off = (((cy + row) * frame.width + cx) * 4) as usize;
+            let dst_off = ((row * cw) * 4) as usize;
+            let len = (cw * 4) as usize;
+            pixels[dst_off..dst_off + len].copy_from_slice(&frame.pixels[src_off..src_off + len]);
+        }
+        Ok(Some(RgbaImage::new(cw, ch, pixels)))
     }
-    let cw = crop_w.min(frame.width.saturating_sub(cx)).max(1);
-    let ch = crop_h.min(frame.height.saturating_sub(cy)).max(1);
-    let mut pixels = vec![0u8; (cw as usize) * (ch as usize) * 4];
-    for row in 0..ch {
-        let src_off = (((cy + row) * frame.width + cx) * 4) as usize;
-        let dst_off = ((row * cw) * 4) as usize;
-        let len = (cw * 4) as usize;
-        pixels[dst_off..dst_off + len].copy_from_slice(&frame.pixels[src_off..src_off + len]);
-    }
-    Ok(Some(RgbaImage::new(cw, ch, pixels)))
 }
 
 pub fn get_pin_composited_image(state: &AppState, pin_id: &str) -> Result<RgbaImage, String> {
@@ -1127,9 +1159,7 @@ pub enum RecordingSource {
 impl RecordingSource {
     fn frame(self, backend: &dyn pxpaste_platform::PlatformBackend) -> Result<RgbaImage, String> {
         match self {
-            Self::Region(rect) => backend
-                .capture_logical_region(rect)
-                .map_err(|e| e.to_string()),
+            Self::Region(rect) => backend.record_region_frame(rect).map_err(|e| e.to_string()),
             Self::Window(id) => backend
                 .record_window_frame(id)
                 .map_err(|e| e.to_string())?
@@ -1175,21 +1205,16 @@ pub fn start_recording(
     let (w, h) = (first.width, first.height);
 
     let max_frames = (target_fps as usize) * 600;
-    let store = Arc::new(Mutex::new(
-        RecordingSegmentStore::create(
-            &state.recordings_dir,
-            session_id.clone(),
-            w,
-            h,
-            target_fps,
-            max_frames,
-        )
-        .map_err(|e| e.to_string())?,
-    ));
-    store
-        .lock()
-        .push_frame(0, &first)
-        .map_err(|e| e.to_string())?;
+    let mut store = RecordingSegmentStore::create(
+        &state.recordings_dir,
+        session_id.clone(),
+        w,
+        h,
+        target_fps,
+        max_frames,
+    )
+    .map_err(|e| e.to_string())?;
+    store.push_frame(0, &first).map_err(|e| e.to_string())?;
     drop(first);
     let input_events = Arc::new(Mutex::new(Vec::<InputOverlayEvent>::new()));
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1208,7 +1233,6 @@ pub fn start_recording(
     }
 
     let stop_clone = stop_flag.clone();
-    let store_clone = store.clone();
     let interval = Duration::from_secs_f64(1.0 / target_fps as f64);
 
     let capture_thread = std::thread::spawn(move || {
@@ -1216,30 +1240,33 @@ pub fn start_recording(
         let started = Instant::now();
         let mut failures = 0;
         let mut deadline = started + interval;
-        while !stop_clone.load(Ordering::Relaxed) {
-            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-            deadline += interval;
-            if stop_clone.load(Ordering::Relaxed) {
-                break;
-            }
-            let ts = started.elapsed().as_millis() as u64;
-            if let Ok(img) = source.frame(backend.as_ref()) {
-                failures = 0;
-                let img = fit_recording_frame(img, w, h);
-                let keep_going = store_clone.lock().push_frame(ts, &img).unwrap_or(false);
-                if !keep_going {
-                    break;
+        let frames = std::iter::from_fn(move || {
+            while !stop_clone.load(Ordering::Relaxed) {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                if stop_clone.load(Ordering::Relaxed) {
+                    return None;
                 }
-            } else {
+                let now = Instant::now();
+                let ts = now.duration_since(started).as_millis() as u64;
+                deadline += interval;
+                if deadline <= now {
+                    deadline = now + interval;
+                }
+                if let Ok(img) = source.frame(backend.as_ref()) {
+                    failures = 0;
+                    return Some((ts, fit_recording_frame(img, w, h)));
+                }
                 failures += 1;
                 if failures >= target_fps {
                     break;
                 }
             }
-            if deadline < Instant::now() {
-                deadline = Instant::now();
-            }
+            None
+        });
+        if let Err(e) = store.write_stream(frames) {
+            eprintln!("Recording write failed: {e}");
         }
+        store
     });
 
     *state.active_recording.lock() = Some(ActiveRecording {
@@ -1248,8 +1275,7 @@ pub fn start_recording(
         stop_flag,
         input_cfg,
         input_events,
-        store,
-        capture_thread: Some(capture_thread),
+        capture_thread,
         #[cfg(target_os = "windows")]
         audio_handle,
     });
@@ -1257,36 +1283,37 @@ pub fn start_recording(
 }
 
 pub fn stop_recording(state: &AppState) -> Result<RecordingSummary, String> {
-    let mut rec = state
+    let rec = state
         .active_recording
         .lock()
         .take()
         .ok_or_else(|| "no active recording session".to_string())?;
 
     rec.stop_flag.store(true, Ordering::SeqCst);
-    if let Some(handle) = rec.capture_thread.take() {
-        let _ = handle.join();
-    }
+    let mut store = rec
+        .capture_thread
+        .join()
+        .map_err(|_| "Recording worker interrupted".to_string())?;
 
     #[cfg(target_os = "windows")]
     let mut audio_wav_path = None;
     #[cfg(not(target_os = "windows"))]
     let audio_wav_path: Option<PathBuf> = None;
     #[cfg(target_os = "windows")]
-    if let Some(audio) = rec.audio_handle.take() {
+    if let Some(audio) = rec.audio_handle {
         if let Ok(pcm) = audio.stop() {
             if !pcm.samples.is_empty() {
-                let wav_path = rec.store.lock().session_dir().join("audio.wav");
+                let wav_path = store.session_dir().join("audio.wav");
                 if pcm.write_wav(&wav_path).is_ok() {
-                    let _ = rec.store.lock().set_audio_wav("audio.wav".to_string());
+                    let _ = store.set_audio_wav("audio.wav".to_string());
                     audio_wav_path = Some(wav_path);
                 }
             }
         }
     }
 
-    let _ = rec.store.lock().mark_completed();
-    let manifest = rec.store.lock().manifest().clone();
+    store.mark_completed().map_err(|e| e.to_string())?;
+    let manifest = store.manifest().clone();
     let input_events = rec.input_events.lock().clone();
     let (width, height) = (manifest.width, manifest.height);
     let duration_ms = manifest.frame_files.last().map_or(0, |f| f.0);

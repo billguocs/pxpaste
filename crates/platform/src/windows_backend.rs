@@ -27,8 +27,9 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
-    GdiFlush, GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, SRCCOPY,
+    GdiFlush, GetDC, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFO,
+    MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY, SRCCOPY,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Com::{
@@ -790,8 +791,19 @@ impl PlatformBackend for WindowsBackend {
     }
 
     fn capture_logical_region(&self, region: LogicalRect) -> PlatformResult<RgbaImage> {
-        let raw = Self::raw_monitors()?;
-        let ref_scale = Self::primary_scale(&raw);
+        // Logical coordinates use the primary display's DPI even on secondary monitors.
+        // Resolve it directly instead of enumerating and allocating every monitor name per frame.
+        let mut dpi_x = 0;
+        let mut dpi_y = 0;
+        let dpi = unsafe {
+            let primary = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+            GetDpiForMonitor(primary, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+        };
+        let ref_scale = if dpi.is_ok() && dpi_x > 0 {
+            (dpi_x as f64 / 96.0).max(0.5)
+        } else {
+            Self::primary_scale(&Self::raw_monitors()?)
+        };
         let px = (region.x * ref_scale).round() as i32;
         let py = (region.y * ref_scale).round() as i32;
         let pw = (region.width * ref_scale).round().max(1.0) as u32;
