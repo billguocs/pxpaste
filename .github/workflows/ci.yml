@@ -62,6 +62,28 @@ jobs:
             $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($file.Name)" | Set-Content "dist/$($file.Name).sha256" -Encoding ascii
           }
+      - name: Verify portable updater preserves user files
+        shell: powershell
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'Portable Update'
+          $downloads = Join-Path $root 'downloads'
+          New-Item -ItemType Directory -Path $downloads -Force | Out-Null
+          $env:PX_EXE = Join-Path $root 'pxpaste.exe'
+          $env:PX_PACKAGE = Join-Path $downloads 'release.zip'
+          $env:PX_PARENT = '2147483647'
+          Copy-Item -Path 'dist/*-portable.zip' -Destination $env:PX_PACKAGE
+          Set-Content -LiteralPath $env:PX_EXE -Value 'old version'
+          Set-Content -LiteralPath (Join-Path $root 'settings.json') -Value 'preserved'
+          # Intercept only the final relaunch so no desktop session is needed.
+          & ./crates/desktop/src/install-update.ps1 -RestartPxPaste {
+            param($FilePath)
+            if ($FilePath -ne $env:PX_EXE) { throw 'Unexpected launch' }
+            $env:PX_RESTARTED = 'yes'
+          }
+          if ($env:PX_RESTARTED -ne 'yes') { throw 'No restart requested' }
+          if ((Get-FileHash $env:PX_EXE).Hash -ne (Get-FileHash target/release/pxpaste.exe).Hash) { throw 'Wrong portable binary' }
+          if ((Get-Content (Join-Path $root 'settings.json')) -ne 'preserved') { throw 'User data changed' }
+          if (Test-Path -LiteralPath $downloads) { throw 'Update files left behind' }
       - name: Verify Windows installers can replace a running PxPaste
         run: |
           $customDir = Join-Path $env:LOCALAPPDATA 'PxPaste Test Folder'
@@ -140,6 +162,16 @@ jobs:
           for file in *.dmg; do
             test -s "$file"
             hdiutil verify "$file"
+            sh -n "$GITHUB_WORKSPACE/crates/desktop/src/install-update.sh"
+            stage=$(mktemp -d)
+            mkdir "$stage/mount"
+            hdiutil attach -readonly -nobrowse -mountpoint "$stage/mount" "$file"
+            src="$stage/mount"
+            if test -d "$src/PxPaste.app"; then src="$src/PxPaste.app"; fi
+            ditto "$src" "$stage/PxPaste.app"
+            hdiutil detach "$stage/mount"
+            test -x "$stage/PxPaste.app/Contents/MacOS/pxpaste"
+            codesign --verify --deep --strict "$stage/PxPaste.app"
             shasum -a 256 "$file" > "$file.sha256"
           done
       - uses: actions/upload-artifact@v4

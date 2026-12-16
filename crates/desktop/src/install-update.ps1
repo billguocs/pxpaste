@@ -1,3 +1,7 @@
+param([scriptblock]$RestartPxPaste = {
+    param($FilePath)
+    Start-Process -FilePath $FilePath -ArgumentList '--dashboard'
+})
 $ErrorActionPreference = 'Stop'
 $package = $env:PX_PACKAGE
 $exe = $env:PX_EXE
@@ -13,7 +17,9 @@ try {
             $entry = @($archive.Entries | Where-Object Name -eq 'pxpaste.exe')
             if ($entry.Count -ne 1) { throw 'Invalid portable package' }
             [IO.Compression.ZipFileExtensions]::ExtractToFile($entry[0], $staged)
-            [IO.File]::Replace($staged, $exe, [NullString]::Value)
+            $backup = Join-Path $folder ([IO.Path]::GetRandomFileName())
+            [IO.File]::Replace($staged, $exe, $backup)
+            Remove-Item -LiteralPath $backup -ErrorAction SilentlyContinue
         } finally {
             $archive.Dispose()
             if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged }
@@ -30,10 +36,11 @@ try {
         $exe = Join-Path $installed 'pxpaste.exe'
     }
     if ($setup -and $setup.ExitCode -notin 0,3010) { throw "Setup failed ($($setup.ExitCode))" }
-    Start-Process -FilePath $exe -ArgumentList '--dashboard'
+    & $RestartPxPaste $exe
     Remove-Item -LiteralPath $package -ErrorAction SilentlyContinue
     try { [IO.Directory]::Delete((Split-Path -LiteralPath $package)) } catch {}
 } catch {
+    if ($PSBoundParameters.ContainsKey("RestartPxPaste")) { throw }
     Add-Type -AssemblyName PresentationFramework
     [System.Windows.MessageBox]::Show("PxPaste update failed. $($_.Exception.Message)","PxPaste")
     Start-Process -FilePath 'explorer.exe' -ArgumentList ('/select,"' + $package + '"')

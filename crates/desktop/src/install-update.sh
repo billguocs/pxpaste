@@ -13,4 +13,3 @@ if /bin/mv "$app" "$stage/previous.app"; then
 fi
 /usr/bin/open "$app"
 /usr/bin/osascript -e 'display alert "PxPaste update failed" message "Please check the application folder permissions."'
-
