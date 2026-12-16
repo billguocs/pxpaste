@@ -299,6 +299,30 @@ impl Storage {
         Ok(())
     }
 
+    /// Move both open and recoverable pins before removing the group.
+    pub fn delete_pin_group(&mut self, id: &str) -> CoreResult<()> {
+        if id == DEFAULT_GROUP_ID {
+            return Err(CoreError::Storage("Cannot remove default group".into()));
+        }
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        tx.execute(
+            "UPDATE pins SET group_id=?1 WHERE group_id=?2",
+            params![DEFAULT_GROUP_ID, id],
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let deleted = tx
+            .execute("DELETE FROM pin_groups WHERE id=?1", params![id])
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if deleted != 1 {
+            return Err(CoreError::Storage("Unknown group".into()));
+        }
+        tx.execute("UPDATE settings SET value_json=json_set(value_json,'$.active_group_id',?1) WHERE key='app_settings' AND json_extract(value_json,'$.active_group_id')=?2",params![DEFAULT_GROUP_ID,id]).map_err(|e|CoreError::Storage(e.to_string()))?;
+        tx.commit().map_err(|e| CoreError::Storage(e.to_string()))
+    }
+
     pub fn list_pin_groups(&self) -> CoreResult<Vec<PinGroup>> {
         let mut stmt = self
             .conn
@@ -1113,6 +1137,42 @@ mod tests {
         assert_eq!(storage.list_history(10).unwrap().len(), 4);
         drop(storage);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deleting_group_preserves_pins_and_resets_selection() {
+        let dir = temp_data_dir("remove-group");
+        let mut storage = Storage::open(&dir).unwrap();
+        let group = PinGroup::new("work");
+        storage.upsert_pin_group(&group).unwrap();
+        storage
+            .save_settings(&AppSettings {
+                active_group_id: group.id.clone(),
+                ..AppSettings::default()
+            })
+            .unwrap();
+        let pin = PinItem::new_text(group.id.clone(), "active".into(), 0.0, 0.0, 1.0);
+        let mut closed = PinItem::new_text(group.id.clone(), "closed".into(), 0.0, 0.0, 1.0);
+        closed.closed_at = Some(Utc::now());
+        storage.upsert_pin(&pin).unwrap();
+        storage.upsert_pin(&closed).unwrap();
+        assert!(storage.delete_pin_group(DEFAULT_GROUP_ID).is_err());
+        storage.delete_pin_group(&group.id).unwrap();
+        assert_eq!(storage.list_pin_groups().unwrap().len(), 1);
+        assert_eq!(
+            storage.load_settings().unwrap().active_group_id,
+            DEFAULT_GROUP_ID
+        );
+        assert_eq!(storage.get_pin(&pin.id).unwrap().group_id, DEFAULT_GROUP_ID);
+        assert_eq!(
+            storage
+                .restore_last_closed_pin(DEFAULT_GROUP_ID)
+                .unwrap()
+                .id,
+            closed.id
+        );
+        drop(storage);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -25,6 +25,8 @@ use crate::overlay_draw::{
     rgba_to_iced, HandleId, PALETTE,
 };
 
+pub const SELECTION_COLOR: Color = Color::from_rgb8(56, 189, 248);
+
 pub fn inline_input_id() -> Id {
     Id::new("pxpaste-inline-text-input")
 }
@@ -91,7 +93,6 @@ pub enum OverlayMessage {
     InlineTextCancel,
     Undo,
     Redo,
-    ToggleMoreActions,
     ActionLongshot,
     ActionRecord,
     ActionPin,
@@ -108,7 +109,6 @@ pub struct OverlayViewState {
     pub physical_bounds: PhysicalRect,
     pub viewport_size: Size,
     pub capture_and_copy: bool,
-    pub show_more_actions: bool,
     pub language: String,
     pub monitors: Vec<FrozenMonitorLayer>,
     pub session: Arc<CaptureSession>,
@@ -183,7 +183,6 @@ impl OverlayViewState {
                 session.virtual_bounds.height.max(1.0) as f32,
             ),
             capture_and_copy,
-            show_more_actions: false,
             language,
             monitors,
             start_point: PointF64::new(session.virtual_bounds.x, session.virtual_bounds.y),
@@ -632,7 +631,7 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
 
             // Selection / snap border (dual-contrast so it stands out on both light and dark screens)
             let border_color = if self.state.selection.is_some() {
-                Color::from_rgb8(56, 189, 248)
+                SELECTION_COLOR
             } else if self.state.control_snap_enabled && self.state.snapped_control_rect.is_some() {
                 Color::from_rgb8(52, 211, 153)
             } else {
@@ -688,7 +687,14 @@ impl canvas::Program<OverlayMessage> for OverlayCanvas<'_> {
             let pill_w = (hud_text.chars().count() as f32 * 8.0 + 20.0).min(bounds.width - 16.0);
             let pill_h = 24.0;
             let pill_x = x0.clamp(8.0, (bounds.width - pill_w - 8.0).max(8.0));
-            let pill_y = if y0 >= pill_h + 8.0 {
+            let pill_y = if self.state.selection.is_some() && x0 + pill_w + 122.0 > local.center_x()
+            {
+                if y0 >= 72.0 {
+                    y0 - 70.0
+                } else {
+                    (y0 + 42.0).min((bounds.height - pill_h - 4.0).max(0.0))
+                }
+            } else if y0 >= pill_h + 8.0 {
                 y0 - pill_h - 6.0
             } else {
                 (y0 + 8.0).min((bounds.height - pill_h - 8.0).max(8.0))
@@ -900,7 +906,7 @@ pub fn view_overlay(state: &OverlayViewState) -> Element<'_, OverlayMessage> {
 
             // Estimated toolbar dimensions for viewport clamping.
             let tb_w = 720.0_f32;
-            let tb_h = if state.show_more_actions { 126.0 } else { 96.0 };
+            let tb_h = 96.0;
             let left = (local_sel.x + local_sel.width - tb_w)
                 .clamp(10.0, (state.viewport_size.width - tb_w - 10.0).max(10.0));
             let mut top = local_sel.y + local_sel.height + 10.0;
@@ -914,27 +920,58 @@ pub fn view_overlay(state: &OverlayViewState) -> Element<'_, OverlayMessage> {
             }
 
             if !state.picking {
-                let record = tool_button(
-                    if state.is_en() {
-                        "● Record"
-                    } else {
-                        "● 录屏"
+                let en = state.is_en();
+                let modes = container(
+                    row![
+                        tool_button(
+                            if en { "Long screenshot" } else { "长截图" },
+                            false,
+                            false,
+                            OverlayMessage::ActionLongshot
+                        ),
+                        tool_button(
+                            if en { "● Record" } else { "● 录屏" },
+                            false,
+                            true,
+                            OverlayMessage::ActionRecord
+                        ),
+                    ]
+                    .spacing(5),
+                )
+                .padding(4)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba8(15, 23, 42, 0.94))),
+                    border: Border {
+                        radius: 8.0.into(),
+                        ..Default::default()
                     },
-                    false,
-                    true,
-                    OverlayMessage::ActionRecord,
-                );
-                let rx = (local_sel.x + local_sel.width - 94.0)
-                    .clamp(4.0, (state.viewport_size.width - 96.0).max(4.0));
-                let mut ry = if local_sel.y >= 38.0 {
-                    local_sel.y - 36.0
+                    ..Default::default()
+                });
+                let center = local_sel.center_x().clamp(0.0, state.viewport_size.width);
+                let half = center
+                    .min(state.viewport_size.width - center)
+                    .max(115.0)
+                    .min(state.viewport_size.width / 2.0);
+                let rx =
+                    (center - half).clamp(0.0, (state.viewport_size.width - 2.0 * half).max(0.0));
+                let mut ry = if local_sel.y >= 42.0 {
+                    local_sel.y - 40.0
                 } else {
                     local_sel.y + 4.0
                 };
-                if ry + 30.0 > top && ry < top + tb_h {
-                    ry = (top - 38.0).max(0.0);
+                if ry + 34.0 > top && ry < top + tb_h {
+                    if top >= 42.0 {
+                        ry = top - 40.0;
+                    } else {
+                        ry = local_sel.y + 4.0;
+                    }
                 }
-                layers.push(pin(opaque(record)).x(rx).y(ry).into());
+                layers.push(
+                    pin(container(opaque(modes)).center_x(half * 2.0))
+                        .x(rx)
+                        .y(ry)
+                        .into(),
+                );
                 layers.push(pin(opaque(toolbar)).x(left).y(top).into());
             }
         }
@@ -1182,17 +1219,6 @@ fn build_floating_toolbar(state: &OverlayViewState) -> Element<'_, OverlayMessag
             false,
             OverlayMessage::ActionSave,
         ),
-        tool_button(
-            match (en, state.show_more_actions) {
-                (true, true) => "Less",
-                (true, false) => "More",
-                (false, true) => "收起",
-                (false, false) => "更多",
-            },
-            state.show_more_actions,
-            false,
-            OverlayMessage::ToggleMoreActions,
-        ),
         button(
             text(if en {
                 "Cancel (Esc)"
@@ -1208,27 +1234,7 @@ fn build_floating_toolbar(state: &OverlayViewState) -> Element<'_, OverlayMessag
     .spacing(5)
     .align_y(Alignment::Center);
 
-    let mut toolbar = column![actions, top_row, bottom_row].spacing(5);
-    if state.show_more_actions {
-        toolbar = toolbar.push(
-            row![
-                tool_button(
-                    if en { "Long screenshot" } else { "长截图" },
-                    false,
-                    false,
-                    OverlayMessage::ActionLongshot,
-                ),
-                tool_button(
-                    if en { "Screen recording" } else { "录屏" },
-                    false,
-                    false,
-                    OverlayMessage::ActionRecord,
-                ),
-            ]
-            .spacing(5),
-        );
-    }
-
+    let toolbar = column![actions, top_row, bottom_row].spacing(5);
     container(toolbar)
         .padding([7, 10])
         .style(|_theme| container::Style {

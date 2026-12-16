@@ -128,6 +128,8 @@ pub enum DashboardMessage {
     SelectGroup(String),
     NewGroupNameChanged(String),
     CreateGroup,
+    ConfirmDeleteGroup(Option<String>),
+    DeleteGroup(String),
     TogglePinClickThrough(String, bool),
     CopyPin(String),
     ClosePin(String),
@@ -252,6 +254,8 @@ pub struct DashboardState {
     pub recently_deleted_page: usize,
     pub recently_deleted_error: Option<String>,
     pub new_group_name: String,
+    pub deleting_group: Option<String>,
+    pub group_notice: Option<(std::time::Instant, GroupNotice)>,
     pub toast: Option<String>,
 
     // Studio state
@@ -347,6 +351,8 @@ impl DashboardState {
             recently_deleted_page: 0,
             recently_deleted_error: None,
             new_group_name: String::new(),
+            deleting_group: None,
+            group_notice: None,
             toast: None,
             selected_doc_id,
             ocr_text: String::new(),
@@ -1299,6 +1305,22 @@ fn thumbnail_preview<'a>(
     .into()
 }
 
+#[derive(Debug, Clone)]
+pub enum GroupNotice {
+    Created(String),
+    Deleted,
+    Empty,
+    Failed,
+}
+
+#[derive(Clone, PartialEq)]
+struct GroupChoice(String, String);
+impl std::fmt::Display for GroupChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+
 fn view_pins(st: &DashboardState) -> Element<'_, DashboardMessage> {
     let lang = &st.settings.language;
     let active_gid = &st.settings.active_group_id;
@@ -1344,38 +1366,112 @@ fn view_pins(st: &DashboardState) -> Element<'_, DashboardMessage> {
     .spacing(8)
     .align_y(Alignment::Center);
 
-    let mut grp_row = row![].spacing(6).align_y(Alignment::Center);
-    for g in &st.groups {
-        let lbl = if g.hidden {
-            format!("{} ({})", g.name, tr(lang, "隐藏", "Hidden"))
-        } else {
-            g.name.clone()
-        };
-        grp_row = grp_row.push(dash_btn(
-            lbl,
-            &g.id == active_gid,
+    let choices: Vec<_> = st
+        .groups
+        .iter()
+        .map(|g| {
+            let mut label = if g.id == pxpaste_core::pin::DEFAULT_GROUP_ID {
+                tr(lang, "默认分组", "Default").into()
+            } else {
+                g.name.clone()
+            };
+            if g.hidden {
+                label.push_str(tr(lang, "（隐藏）", " (Hidden)"));
+            }
+            GroupChoice(g.id.clone(), label)
+        })
+        .collect();
+    let selected = choices.iter().find(|g| &g.0 == active_gid).cloned();
+    let mut selector = row![
+        iced::widget::pick_list(choices, selected, |g: GroupChoice| {
+            DashboardMessage::SelectGroup(g.0)
+        })
+        .width(Length::Fill)
+        .text_size(13)
+    ]
+    .align_y(Alignment::Center)
+    .spacing(8);
+    let confirming = st.deleting_group.as_ref() == Some(active_gid);
+    if active_gid != pxpaste_core::pin::DEFAULT_GROUP_ID {
+        selector = selector.push(dash_btn(
+            tr(lang, "删除分组", "Delete Group"),
             false,
-            DashboardMessage::SelectGroup(g.id.clone()),
+            true,
+            DashboardMessage::ConfirmDeleteGroup(Some(active_gid.clone())),
         ));
     }
-    grp_row = grp_row
-        .push(
+    let mut grp_row = column![selector].spacing(8);
+    if confirming {
+        grp_row = grp_row
+            .push(
+                text(tr(
+                    lang,
+                    "删除此分组？所有贴图（含已关闭的贴图）将移至默认分组。",
+                    "Delete this group? All pins, including closed pins, will move to Default.",
+                ))
+                .size(12)
+                .style(txt_secondary),
+            )
+            .push(
+                row![
+                    dash_btn(
+                        tr(lang, "取消", "Cancel"),
+                        false,
+                        false,
+                        DashboardMessage::ConfirmDeleteGroup(None)
+                    ),
+                    dash_btn(
+                        tr(lang, "确认删除", "Confirm Delete"),
+                        false,
+                        true,
+                        DashboardMessage::DeleteGroup(active_gid.clone())
+                    )
+                ]
+                .spacing(8),
+            );
+    }
+    grp_row = grp_row.push(
+        row![
             text_input(
-                tr(lang, "新分组名称...", "New group name..."),
-                &st.new_group_name,
+                tr(lang, "新分组名称…", "New group name…"),
+                &st.new_group_name
             )
             .on_input(DashboardMessage::NewGroupNameChanged)
             .on_submit(DashboardMessage::CreateGroup)
-            .width(Length::Fixed(160.0))
+            .width(Length::Fill)
             .padding([5, 8])
             .size(12.5),
-        )
-        .push(dash_btn(
-            tr(lang, "+ 新建分组", "+ Add Group"),
-            false,
-            false,
-            DashboardMessage::CreateGroup,
-        ));
+            dash_btn(
+                tr(lang, "+ 新建分组", "+ Add Group"),
+                true,
+                false,
+                DashboardMessage::CreateGroup
+            )
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    );
+    if let Some((_, notice)) = &st.group_notice {
+        let msg = match notice {
+            GroupNotice::Created(name) => {
+                format!("{} {name}", tr(lang, "已创建分组", "Created group"))
+            }
+            GroupNotice::Deleted => tr(
+                lang,
+                "分组已删除，贴图已移至默认分组",
+                "Group deleted. Pins moved to Default.",
+            )
+            .into(),
+            GroupNotice::Empty => tr(lang, "请输入分组名称", "Enter a group name").into(),
+            GroupNotice::Failed => tr(
+                lang,
+                "分组操作失败，请重试",
+                "Could not update groups. Please try again.",
+            )
+            .into(),
+        };
+        grp_row = grp_row.push(text(msg).size(12).style(txt_secondary));
+    }
 
     let mut open_col = column![text(format!(
         "{} ({})",

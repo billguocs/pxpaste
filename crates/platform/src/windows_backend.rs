@@ -182,6 +182,22 @@ impl WindowsBackend {
         Self
     }
 
+    fn reference_scale() -> PlatformResult<f64> {
+        // Logical coordinates use the primary display's DPI even on secondary monitors.
+        // Resolve it directly instead of enumerating and allocating every monitor name per frame.
+        let mut dpi_x = 0;
+        let mut dpi_y = 0;
+        let dpi = unsafe {
+            let primary = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+            GetDpiForMonitor(primary, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+        };
+        Ok(if dpi.is_ok() && dpi_x > 0 {
+            (dpi_x as f64 / 96.0).max(0.5)
+        } else {
+            Self::primary_scale(&Self::raw_monitors()?)
+        })
+    }
+
     fn primary_scale(monitors: &[RawWinMonitor]) -> f64 {
         monitors
             .iter()
@@ -791,19 +807,7 @@ impl PlatformBackend for WindowsBackend {
     }
 
     fn capture_logical_region(&self, region: LogicalRect) -> PlatformResult<RgbaImage> {
-        // Logical coordinates use the primary display's DPI even on secondary monitors.
-        // Resolve it directly instead of enumerating and allocating every monitor name per frame.
-        let mut dpi_x = 0;
-        let mut dpi_y = 0;
-        let dpi = unsafe {
-            let primary = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
-            GetDpiForMonitor(primary, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
-        };
-        let ref_scale = if dpi.is_ok() && dpi_x > 0 {
-            (dpi_x as f64 / 96.0).max(0.5)
-        } else {
-            Self::primary_scale(&Self::raw_monitors()?)
-        };
+        let ref_scale = Self::reference_scale()?;
         let px = (region.x * ref_scale).round() as i32;
         let py = (region.y * ref_scale).round() as i32;
         let pw = (region.width * ref_scale).round().max(1.0) as u32;
@@ -865,6 +869,48 @@ impl PlatformBackend for WindowsBackend {
     }
     fn record_window_frame(&self, id: u64) -> PlatformResult<Option<RgbaImage>> {
         Self::window_pixels(id, false)
+    }
+    fn recording_window_bounds(&self, id: u64) -> Option<LogicalRect> {
+        let scale = Self::reference_scale().ok()?;
+        let hwnd = HWND(id as usize as *mut std::ffi::c_void);
+        let mut rect = RECT::default();
+        unsafe {
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut rect as *mut RECT).cast(),
+                size_of::<RECT>() as u32,
+            )
+            .is_err()
+            {
+                GetWindowRect(hwnd, &mut rect).ok()?;
+            }
+        }
+        Some(LogicalRect::new(
+            rect.left as f64 / scale,
+            rect.top as f64 / scale,
+            (rect.right - rect.left) as f64 / scale,
+            (rect.bottom - rect.top) as f64 / scale,
+        ))
+    }
+    fn position_capture_edge(&self, handle: isize, bounds: LogicalRect) {
+        let scale = Self::reference_scale().unwrap_or(1.0);
+        let hwnd = HWND(handle as *mut std::ffi::c_void);
+        let x = (bounds.x * scale).round() as i32;
+        let y = (bounds.y * scale).round() as i32;
+        let w = (bounds.right() * scale).round() as i32 - x;
+        let h = (bounds.bottom() * scale).round() as i32 - y;
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                w.max(1),
+                h.max(1),
+                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            );
+        }
     }
     fn exclude_recording_controls(&self, handle: isize) {
         use windows::Win32::UI::WindowsAndMessaging::{

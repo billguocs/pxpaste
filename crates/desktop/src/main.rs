@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod capture_frame;
 mod dashboard;
 mod dock;
 mod hotkeys;
@@ -62,7 +63,7 @@ use raw_window_handle::RawWindowHandle;
 use tracing::{error, info, warn};
 
 use crate::dashboard::{
-    history_scroll_id, view_dashboard, DashboardMessage, DashboardState, DashboardTab,
+    history_scroll_id, view_dashboard, DashboardMessage, DashboardState, DashboardTab, GroupNotice,
     DEVELOPER_PROFILE_URL,
 };
 use crate::dock::{view_dock, DockMessage};
@@ -183,6 +184,7 @@ enum Message {
         result: Result<CommitCaptureOutcome, String>,
     },
     CaptureCopyFeedbackTick,
+    GroupNoticeTick,
     CancelCapture,
 
     // Pin windows
@@ -261,6 +263,8 @@ struct DesktopApp {
     dock_window_id: Option<window::Id>,
     dashboard_window_id: Option<window::Id>,
     longshot_window_id: Option<window::Id>,
+    longshot_frame: Option<capture_frame::CaptureFrame>,
+    recording_frame: Option<capture_frame::CaptureFrame>,
     longshot_starting: bool,
     recorder_window_id: Option<window::Id>,
     exporting_session: Option<String>,
@@ -322,6 +326,8 @@ impl DesktopApp {
             dock_window_id: None,
             dashboard_window_id: None,
             longshot_window_id: None,
+            longshot_frame: None,
+            recording_frame: None,
             longshot_starting: false,
             recorder_window_id: None,
             exporting_session: None,
@@ -467,6 +473,9 @@ impl DesktopApp {
             }
         }
 
+        if self.dashboard_window_id.is_some_and(|id|matches!(self.windows.get(&id),Some(WindowKind::Dashboard(d)) if d.group_notice.is_some())){
+            subs.push(time::every(Duration::from_millis(250)).map(|_|Message::GroupNoticeTick));
+        }
         // Longshot auto-scroll timer
         if self.auto_scrolling_longshot().is_some() {
             subs.push(time::every(Duration::from_millis(420)).map(|_| Message::LongshotAutoTick));
@@ -480,7 +489,7 @@ impl DesktopApp {
 
         // Recorder playback timer
         if self.recording_bar_id().is_some() {
-            subs.push(time::every(Duration::from_millis(250)).map(|_| Message::RecordingTick));
+            subs.push(time::every(Duration::from_millis(66)).map(|_| Message::RecordingTick));
         }
         let rec_playing = self
             .recorder_window_id
@@ -760,6 +769,13 @@ impl DesktopApp {
             return Task::none();
         }
         let started = Instant::now();
+        let target = match source {
+            ops::RecordingSource::Window(id) => Some(id),
+            _ => None,
+        };
+        let region = target
+            .and_then(|id| self.state.platform.recording_window_bounds(id))
+            .unwrap_or(region);
         let screen = self
             .state
             .platform
@@ -806,10 +822,13 @@ impl DesktopApp {
             },
             ..Default::default()
         });
+        let (frame, outline) =
+            capture_frame::CaptureFrame::open(&self.state, region, screen, Some(started), target);
+        self.recording_frame = Some(frame);
         self.windows.insert(id, WindowKind::RecordingBar(started));
         self.refresh_open_dashboard();
         #[cfg(windows)]
-        {
+        let controls = {
             let state = Arc::clone(&self.state);
             open.then(move |id| {
                 let state = Arc::clone(&state);
@@ -822,9 +841,10 @@ impl DesktopApp {
                 })
                 .discard()
             })
-        }
+        };
         #[cfg(not(windows))]
-        open.discard()
+        let controls = open.discard();
+        Task::batch([outline, controls])
     }
 
     fn open_dock_window(&mut self) -> Task<Message> {
@@ -1018,6 +1038,36 @@ impl DesktopApp {
         dashboard.capture_shortcut_status = self.capture_shortcut_status();
         dashboard.rejected_shortcuts = self.rejected_shortcuts().to_vec();
         dashboard
+    }
+
+    fn refresh_groups(&mut self, id: window::Id, notice: Option<GroupNotice>) {
+        let (groups, pins) = {
+            let db = self.state.storage.lock();
+            (
+                db.list_pin_groups().unwrap_or_default(),
+                db.list_pins(true).unwrap_or_default(),
+            )
+        };
+        for kind in self.windows.values_mut() {
+            if let WindowKind::Pin(p) = kind {
+                p.groups.clone_from(&groups);
+                if let Some(pin) = pins.iter().find(|pin| pin.id == p.pin.id) {
+                    p.pin.group_id.clone_from(&pin.group_id);
+                }
+            }
+        }
+        if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&id) {
+            d.settings
+                .active_group_id
+                .clone_from(&self.state.settings.read().active_group_id);
+            d.groups = groups;
+            d.pins = pins;
+            d.pin_preview = None;
+            d.deleting_group = None;
+            d.group_notice = notice.map(|n| (Instant::now(), n));
+            d.toast = None;
+        }
+        self.refresh_pin_thumbs(id);
     }
 
     fn refresh_open_dashboard(&mut self) {
@@ -1290,12 +1340,6 @@ impl DesktopApp {
                 if let Some(ov) = self.active_overlay_mut() {
                     ov.finish_edit(false);
                     ov.annotations.redo();
-                }
-                Task::none()
-            }
-            OverlayMessage::ToggleMoreActions => {
-                if let Some(ov) = self.active_overlay_mut() {
-                    ov.show_more_actions = !ov.show_more_actions;
                 }
                 Task::none()
             }
@@ -2201,6 +2245,7 @@ impl DesktopApp {
                 let mut load_thumbs = false;
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
                     d.active_tab = tab;
+                    d.deleting_group = None;
                     d.pin_preview = None;
                     d.pin_thumbs.clear();
                     d.toast = None;
@@ -2387,8 +2432,10 @@ impl DesktopApp {
                 Task::none()
             }
             DashboardMessage::SelectGroup(gid) => {
-                let _ = ops::set_active_group(&self.state, &gid);
-                self.refresh_open_dashboard();
+                let error = ops::set_active_group(&self.state, &gid)
+                    .err()
+                    .map(|_| GroupNotice::Failed);
+                self.refresh_groups(win_id, error);
                 Task::none()
             }
             DashboardMessage::NewGroupNameChanged(val) => {
@@ -2398,17 +2445,72 @@ impl DesktopApp {
                 Task::none()
             }
             DashboardMessage::CreateGroup => {
-                let name = if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
-                    std::mem::take(&mut d.new_group_name)
-                } else {
-                    String::new()
+                let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) else {
+                    return Task::none();
                 };
-                if let Ok(g) = ops::create_pin_group(&self.state, &name) {
-                    let _ = ops::set_active_group(&self.state, &g.id);
-                    self.refresh_open_dashboard();
-                    set_toast(self, format!("Created group: {}", g.name));
+                if d.new_group_name.trim().is_empty() {
+                    d.group_notice = Some((Instant::now(), GroupNotice::Empty));
+                    return Task::none();
+                }
+                let result = ops::create_pin_group(&self.state, &d.new_group_name)
+                    .and_then(|g| ops::set_active_group(&self.state, &g.id).map(|_| g));
+                let notice = match result {
+                    Ok(g) => {
+                        d.new_group_name.clear();
+                        GroupNotice::Created(g.name)
+                    }
+                    Err(_) => GroupNotice::Failed,
+                };
+                self.refresh_groups(win_id, Some(notice));
+                Task::none()
+            }
+            DashboardMessage::ConfirmDeleteGroup(gid) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.deleting_group = gid;
+                    d.group_notice = None;
                 }
                 Task::none()
+            }
+            DashboardMessage::DeleteGroup(gid) => {
+                let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) else {
+                    return Task::none();
+                };
+                if d.deleting_group.take().as_ref() != Some(&gid)
+                    || d.settings.active_group_id != gid
+                {
+                    return Task::none();
+                }
+                let moved: Vec<_> = d
+                    .pins
+                    .iter()
+                    .filter(|p| p.group_id == gid && p.closed_at.is_none() && !p.hidden)
+                    .map(|p| p.id.clone())
+                    .collect();
+                if ops::delete_pin_group(&self.state, &gid).is_err() {
+                    d.group_notice = Some((Instant::now(), GroupNotice::Failed));
+                    return Task::none();
+                }
+                let hidden = d
+                    .groups
+                    .iter()
+                    .any(|g| g.id == pxpaste_core::pin::DEFAULT_GROUP_ID && g.hidden);
+                self.refresh_groups(win_id, Some(GroupNotice::Deleted));
+                let mut tasks = Vec::new();
+                for pid in moved {
+                    if hidden {
+                        if let Some(id) = self.pin_windows.remove(&pid) {
+                            self.clear_hovered_pin_if(id);
+                            self.windows.remove(&id);
+                            tasks.push(window::close(id));
+                        }
+                    } else if !self.pin_windows.contains_key(&pid) {
+                        let pin = self.state.storage.lock().get_pin(&pid);
+                        if let Ok(pin) = pin {
+                            tasks.push(self.open_pin_window(pin));
+                        }
+                    }
+                }
+                Task::batch(tasks)
             }
             DashboardMessage::TogglePinClickThrough(pid, enabled) => {
                 let _ = ops::set_pin_click_through(&self.state, &pid, enabled);
@@ -3913,6 +4015,20 @@ impl DesktopApp {
                 Task::none()
             }
 
+            Message::GroupNoticeTick => {
+                if let Some(WindowKind::Dashboard(d)) = self
+                    .dashboard_window_id
+                    .and_then(|id| self.windows.get_mut(&id))
+                {
+                    if d.group_notice
+                        .as_ref()
+                        .is_some_and(|(start, _)| start.elapsed() >= Duration::from_secs(3))
+                    {
+                        d.group_notice = None;
+                    }
+                }
+                Task::none()
+            }
             Message::CaptureCopyFeedbackTick => {
                 if self
                     .capture_copy_feedback_at
@@ -4406,7 +4522,10 @@ impl DesktopApp {
                         self.longshot_window_id = Some(win_id);
                         self.windows
                             .insert(win_id, WindowKind::Longshot(Box::new(ls_state)));
-                        open_task.discard()
+                        let (frame, outline) =
+                            capture_frame::CaptureFrame::open(&self.state, region, vb, None, None);
+                        self.longshot_frame = Some(frame);
+                        Task::batch([outline, open_task.discard()])
                     }
                     Err(e) => {
                         warn!(error = %e, "start_long_screenshot failed");
@@ -4592,9 +4711,15 @@ impl DesktopApp {
                 if finished {
                     return self.update(Message::StopRecordingNow);
                 }
-                Task::none()
+                self.recording_frame
+                    .as_mut()
+                    .map_or_else(Task::none, |frame| frame.track(&self.state))
             }
             Message::StopRecordingNow => {
+                let outline = self
+                    .recording_frame
+                    .take()
+                    .map_or_else(Task::none, capture_frame::CaptureFrame::close);
                 let close = self.recording_bar_id().map_or_else(Task::none, |id| {
                     self.windows.remove(&id);
                     window::close(id)
@@ -4609,7 +4734,7 @@ impl DesktopApp {
                         Task::none()
                     }
                 };
-                Task::batch([close, next])
+                Task::batch([outline, close, next])
             }
             Message::OpenRecorderWith(summary) => {
                 let first = ops::get_recording_frame(&self.state, 0, true).ok();
@@ -4912,9 +5037,8 @@ impl DesktopApp {
                 } else if self.dashboard_window_id == Some(win_id) {
                     self.dashboard_window_id = None;
                 } else if self.longshot_window_id == Some(win_id) {
-                    self.longshot_window_id = None;
                     ops::cancel_long_screenshot(&self.state);
-                    self.sync_context_escape();
+                    return self.close_longshot_window();
                 } else if self.recorder_window_id == Some(win_id) {
                     self.recorder_window_id = None;
                 } else if let Some(WindowKind::Pin(pv)) = removed {
@@ -4957,9 +5081,8 @@ impl DesktopApp {
                 } else if self.dashboard_window_id == Some(win_id) {
                     self.dashboard_window_id = None;
                 } else if self.longshot_window_id == Some(win_id) {
-                    self.longshot_window_id = None;
                     ops::cancel_long_screenshot(&self.state);
-                    self.sync_context_escape();
+                    return self.close_longshot_window();
                 } else if self.recorder_window_id == Some(win_id) {
                     self.recorder_window_id = None;
                 } else if let Some(WindowKind::Pin(pv)) = removed {
@@ -5011,7 +5134,11 @@ impl DesktopApp {
         if let Some(wid) = self.longshot_window_id.take() {
             self.windows.remove(&wid);
             self.sync_context_escape();
-            return window::close(wid);
+            let outline = self
+                .longshot_frame
+                .take()
+                .map_or_else(Task::none, capture_frame::CaptureFrame::close);
+            return Task::batch([outline, window::close(wid)]);
         }
         Task::none()
     }
@@ -5270,6 +5397,21 @@ impl DesktopApp {
     }
 
     fn view(&self, window_id: window::Id) -> Element<'_, Message> {
+        if let Some(color) = self
+            .recording_frame
+            .iter()
+            .chain(&self.longshot_frame)
+            .find_map(|frame| frame.color(window_id))
+        {
+            return container(Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(color.into()),
+                    ..Default::default()
+                })
+                .into();
+        }
         let lang = self.state.settings.read().language.clone();
         match self.windows.get(&window_id) {
             Some(WindowKind::Overlay(ov)) => {

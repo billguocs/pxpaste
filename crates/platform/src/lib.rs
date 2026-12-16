@@ -117,6 +117,14 @@ pub trait PlatformBackend: Send + Sync {
     fn record_window_frame(&self, id: u64) -> PlatformResult<Option<RgbaImage>> {
         self.capture_window_frame(id)
     }
+    fn recording_window_bounds(&self, id: u64) -> Option<LogicalRect> {
+        self.enumerate_visible_windows()
+            .ok()?
+            .into_iter()
+            .find(|w| w.id == id)
+            .map(|w| w.logical_bounds)
+    }
+    fn position_capture_edge(&self, _handle: isize, _bounds: LogicalRect) {}
     fn exclude_recording_controls(&self, _handle: isize) {}
 
     /// Resolves the window under a logical point before opening the long screenshot panel.

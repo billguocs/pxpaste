@@ -561,6 +561,16 @@ pub fn create_pin_group(state: &AppState, name: &str) -> Result<PinGroup, String
     Ok(group)
 }
 
+pub fn delete_pin_group(state: &AppState, id: &str) -> Result<(), String> {
+    let mut storage = state.storage.lock();
+    storage.delete_pin_group(id).map_err(|e| e.to_string())?;
+    let mut settings = state.settings.write();
+    if settings.active_group_id == id {
+        settings.active_group_id = pxpaste_core::pin::DEFAULT_GROUP_ID.into();
+    }
+    Ok(())
+}
+
 pub fn set_active_group(state: &AppState, group_id: &str) -> Result<AppSettings, String> {
     let mut settings = state.settings.read().clone();
     settings.active_group_id = group_id.to_string();
