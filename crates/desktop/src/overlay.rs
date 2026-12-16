@@ -906,13 +906,13 @@ pub fn view_overlay(state: &OverlayViewState) -> Element<'_, OverlayMessage> {
 
             // Estimated toolbar dimensions for viewport clamping.
             let tb_w = 720.0_f32;
-            let tb_h = 96.0;
+            let tb_h = 108.0;
             let left = (local_sel.x + local_sel.width - tb_w)
                 .clamp(10.0, (state.viewport_size.width - tb_w - 10.0).max(10.0));
             let mut top = local_sel.y + local_sel.height + 10.0;
             if top + tb_h > state.viewport_size.height - 10.0 {
-                if local_sel.y >= tb_h + 14.0 {
-                    top = local_sel.y - tb_h - 10.0;
+                if local_sel.y >= tb_h + 80.0 {
+                    top = local_sel.y - tb_h - 76.0;
                 } else {
                     // Full-screen selection: anchor neatly inside bottom-right
                     top = (state.viewport_size.height - tb_h - 16.0).max(10.0);
@@ -947,27 +947,20 @@ pub fn view_overlay(state: &OverlayViewState) -> Element<'_, OverlayMessage> {
                     },
                     ..Default::default()
                 });
-                let center = local_sel.center_x().clamp(0.0, state.viewport_size.width);
-                let half = center
-                    .min(state.viewport_size.width - center)
-                    .max(115.0)
-                    .min(state.viewport_size.width / 2.0);
-                let rx =
-                    (center - half).clamp(0.0, (state.viewport_size.width - 2.0 * half).max(0.0));
-                let mut ry = if local_sel.y >= 42.0 {
+                let mode_width =
+                    (if en { 224.0_f32 } else { 156.0 }).min(state.viewport_size.width);
+                let rx = (local_sel.center_x() - mode_width * 0.5)
+                    .clamp(0.0, (state.viewport_size.width - mode_width).max(0.0));
+                let ry = if local_sel.y >= 42.0 {
                     local_sel.y - 40.0
                 } else {
-                    local_sel.y + 4.0
+                    local_sel.y.max(0.0) + 4.0
                 };
-                if ry + 34.0 > top && ry < top + tb_h {
-                    if top >= 42.0 {
-                        ry = top - 40.0;
-                    } else {
-                        ry = local_sel.y + 4.0;
-                    }
+                if top >= local_sel.y && top < ry + 40.0 {
+                    top = ry + 40.0;
                 }
                 layers.push(
-                    pin(container(opaque(modes)).center_x(half * 2.0))
+                    pin(container(opaque(modes)).center_x(mode_width))
                         .x(rx)
                         .y(ry)
                         .into(),

@@ -842,7 +842,9 @@ impl DesktopApp {
                 .discard()
             })
         };
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        let controls = open.then(capture_frame::configure_mac);
+        #[cfg(not(any(windows, target_os = "macos")))]
         let controls = open.discard();
         Task::batch([outline, controls])
     }

@@ -3394,6 +3394,7 @@ dependencies = [
  "iced",
  "iced_tiny_skia",
  "image",
+ "objc2-app-kit 0.3.2",
  "parking_lot",
  "pxpaste-app",
  "pxpaste-core",
