@@ -139,6 +139,64 @@ impl NativeHotkeys {
         }
     }
 
+    // Reserve new keys before persisting. Keep old registrations alive until
+    // commit, including keys being swapped between two actions.
+    pub fn commit_bindings<T>(
+        &mut self,
+        shortcuts: &ShortcutSettings,
+        lang: &str,
+        save: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut actions = HashMap::new();
+        let mut added = Vec::new();
+        let result = (|| {
+            for (action, raw) in bindings(shortcuts) {
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                let key = parse_hotkey(raw)?;
+                if !self.id_to_action.contains_key(&key.id()) {
+                    self.manager.register(key).map_err(|_| {
+                        format!(
+                            "{} {raw}",
+                            crate::i18n::tr(
+                                lang,
+                                "快捷键被占用或系统不支持：",
+                                "Shortcut in use or unsupported:"
+                            )
+                        )
+                    })?;
+                    added.push(key);
+                }
+                actions.insert(key.id(), action);
+            }
+            save()
+        })();
+        if result.is_err() {
+            for key in added {
+                let _ = self.manager.unregister(key);
+            }
+            return result;
+        }
+        self.registered.retain(|key| {
+            if actions.contains_key(&key.id()) {
+                true
+            } else {
+                let _ = self.manager.unregister(*key);
+                false
+            }
+        });
+        self.registered.extend(added);
+        self.capture_status = if shortcuts.capture.trim().is_empty() {
+            CaptureShortcutStatus::Disabled
+        } else {
+            CaptureShortcutStatus::Registered
+        };
+        self.rejected_shortcuts.clear();
+        self.id_to_action = actions;
+        result
+    }
+
     pub fn capture_status(&self) -> CaptureShortcutStatus {
         self.capture_status
     }
@@ -168,6 +226,22 @@ fn bindings(shortcuts: &ShortcutSettings) -> [(HotkeyAction, &str); 5] {
 pub enum ShortcutEditError {
     Invalid(String),
     Duplicate(String),
+}
+
+impl ShortcutEditError {
+    pub fn message(&self, lang: &str) -> String {
+        use crate::i18n::tr;
+        match self {
+            Self::Invalid(key) => format!(
+                "{} {key}",
+                tr(lang, "快捷键格式无效：", "Invalid shortcut:")
+            ),
+            Self::Duplicate(key) => format!(
+                "{} {key}",
+                tr(lang, "多个操作使用了相同的快捷键：", "Duplicate shortcut:")
+            ),
+        }
+    }
 }
 
 pub fn validate_shortcut_edit(shortcuts: &ShortcutSettings) -> Result<(), ShortcutEditError> {

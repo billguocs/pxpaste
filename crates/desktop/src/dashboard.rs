@@ -148,6 +148,7 @@ pub enum DashboardMessage {
     SelectRecentlyDeletedPage(usize),
     RestoreDeletedHistoryEntry(String),
     // Studio tab
+    StudioPage(usize),
     SelectStudioDoc(String),
     RunOcr,
     OcrTextChanged(String),
@@ -259,6 +260,7 @@ pub struct DashboardState {
     pub toast: Option<String>,
 
     // Studio state
+    pub studio_page: usize,
     pub selected_doc_id: String,
     pub ocr_text: String,
     pub tts_voices: Vec<TtsVoiceInfo>,
@@ -354,6 +356,7 @@ impl DashboardState {
             deleting_group: None,
             group_notice: None,
             toast: None,
+            studio_page: 0,
             selected_doc_id,
             ocr_text: String::new(),
             tts_voices,
@@ -429,6 +432,26 @@ impl DashboardState {
             .iter()
     }
 
+    const STUDIO_SIZE: usize = 4;
+    pub fn studio_pages(&self) -> usize {
+        self.history.len().div_ceil(Self::STUDIO_SIZE).max(1)
+    }
+    pub fn studio_entries(&self) -> impl Iterator<Item = &HistoryEntry> {
+        self.history
+            .iter()
+            .skip(self.studio_page * Self::STUDIO_SIZE)
+            .take(Self::STUDIO_SIZE)
+    }
+    pub fn select_studio_doc(&mut self, id: String) {
+        if self.selected_doc_id != id {
+            self.barcodes.clear();
+            self.barcode_status = None;
+            self.translation_doc = None;
+            self.preview_handle = None;
+            self.preview_bytes = None;
+            self.selected_doc_id = id;
+        }
+    }
     pub fn visible_history_entries(&self) -> impl Iterator<Item = &HistoryEntry> {
         let active = (!self.showing_recently_deleted)
             .then(|| self.history_page_entries())
@@ -439,7 +462,11 @@ impl DashboardState {
             .then(|| self.recently_deleted_page_entries())
             .into_iter()
             .flatten();
-        active.chain(deleted)
+        let studio = self.active_tab == DashboardTab::Studio;
+        active
+            .chain(deleted)
+            .filter(move |_| !studio)
+            .chain(self.studio_entries().filter(move |_| studio))
     }
 
     pub fn selected_history_entry(&self) -> Option<&HistoryEntry> {
@@ -2064,19 +2091,95 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
     ]
     .spacing(4);
 
-    // Document picker pills (most recent 6 captures)
-    let mut doc_row = row![text(tr(lang, "选择截图：", "Document:"))
-        .size(12.5)
-        .style(txt_secondary)]
-    .spacing(6)
-    .align_y(Alignment::Center);
-    for h in st.history.iter().take(6) {
-        doc_row = doc_row.push(dash_btn(
-            format!("{}×{}", h.width, h.height),
-            h.document_id == st.selected_doc_id,
-            false,
-            DashboardMessage::SelectStudioDoc(h.document_id.clone()),
-        ));
+    let mut doc_row = column![].spacing(8);
+    if st.history.is_empty() {
+        doc_row = doc_row.push(
+            text(tr(
+                lang,
+                "暂无截图，请先截取需要识别的内容。",
+                "Take a screenshot to start recognition.",
+            ))
+            .size(13)
+            .style(txt_muted),
+        );
+    } else {
+        let mut nav = row![text(tr(lang, "选择截图", "Choose screenshot"))
+            .size(14)
+            .style(txt_primary)]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        if let Some(h) = st
+            .history
+            .iter()
+            .find(|h| h.document_id == st.selected_doc_id)
+        {
+            nav = nav.push(
+                text(format!(
+                    "{} {} · {}×{}",
+                    tr(lang, "已选", "Selected"),
+                    h.created_at.with_timezone(&Local).format("%m-%d %H:%M:%S"),
+                    h.width,
+                    h.height
+                ))
+                .size(12)
+                .style(txt_secondary)
+                .width(Length::Fill),
+            );
+        }
+        let page = st.studio_page;
+        nav = nav
+            .push(
+                button(text("‹"))
+                    .on_press_maybe(page.checked_sub(1).map(DashboardMessage::StudioPage)),
+            )
+            .push(text(format!("{} / {}", page + 1, st.studio_pages())).size(12))
+            .push(button(text("›")).on_press_maybe(
+                (page + 1 < st.studio_pages()).then_some(DashboardMessage::StudioPage(page + 1)),
+            ));
+        let mut tiles = row![].spacing(8);
+        for h in st.studio_entries() {
+            let selected = h.document_id == st.selected_doc_id;
+            let thumb: Element<'_, DashboardMessage> =
+                if let Some(handle) = st.history_thumbs.get(&h.document_id) {
+                    thumbnail_preview(
+                        handle,
+                        iced_image::Image::new(handle.clone())
+                            .width(Length::Fill)
+                            .height(76)
+                            .into(),
+                    )
+                } else {
+                    container(text(tr(lang, "预览不可用", "No preview")).size(11))
+                        .height(76)
+                        .width(Length::Fill)
+                        .into()
+                };
+            let tile = button(
+                column![
+                    thumb,
+                    text(
+                        h.created_at
+                            .with_timezone(&Local)
+                            .format("%m-%d %H:%M:%S")
+                            .to_string()
+                    )
+                    .size(12),
+                    text(format!("{}×{}", h.width, h.height)).size(11)
+                ]
+                .spacing(3)
+                .align_x(Alignment::Center),
+            )
+            .padding(6)
+            .width(Length::FillPortion(1))
+            .style(if selected {
+                button::primary
+            } else {
+                button::secondary
+            })
+            .on_press(DashboardMessage::SelectStudioDoc(h.document_id.clone()));
+            tiles = tiles.push(tile);
+        }
+        doc_row = doc_row.push(nav).push(tiles);
     }
 
     // OCR + TTS Card
@@ -3178,7 +3281,9 @@ fn view_settings<'a>(
                 DashboardMessage::ScToggleChanged,
                 HotkeyAction::TogglePinsVisibility,
             ),
-            if st.rejected_shortcuts.is_empty() {
+            if let Err(error)=crate::hotkeys::validate_shortcut_edit(sc){
+                text(error.message(lang)).size(13).color(Color::from_rgb8(225,75,75))
+            }else if st.rejected_shortcuts.is_empty() {
                 text(capture_shortcut_status_text(lang, st.capture_shortcut_status))
                     .size(12)
                     .style(txt_muted)

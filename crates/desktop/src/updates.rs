@@ -77,6 +77,108 @@ fn parse(json: &Value, current: &str, suffix: &str) -> Result<Option<Release>, S
     }))
 }
 
+// Automatic proxy mode follows the current Windows user's proxy, bypass and PAC rules.
+#[cfg(windows)]
+fn get(url: &str, seconds: u64, limit: u64) -> Result<Vec<u8>, String> {
+    use std::{
+        ffi::c_void,
+        ptr::{null, null_mut},
+        time::Instant,
+    };
+    use windows_sys::Win32::Networking::WinHttp::*;
+    struct Handle(*mut c_void);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe {
+                WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+    fn handle(p: *mut c_void) -> Result<Handle, String> {
+        if p.is_null() {
+            Err(std::io::Error::last_os_error().to_string())
+        } else {
+            Ok(Handle(p))
+        }
+    }
+    fn check(ok: i32) -> Result<(), String> {
+        if ok == 0 {
+            Err(std::io::Error::last_os_error().to_string())
+        } else {
+            Ok(())
+        }
+    }
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+    let (host, path) = url
+        .strip_prefix("https://")
+        .and_then(|s| s.split_once('/'))
+        .ok_or("Invalid update URL")?;
+    let timeout = Duration::from_secs(seconds);
+    let start = Instant::now();
+    let ms = timeout.as_millis() as i32;
+    // Synchronous requests only. The handles stay alive in dependency order and
+    // WinHTTP never retains our buffers after these calls return.
+    unsafe {
+        let session = handle(WinHttpOpen(
+            wide(concat!("PxPaste/", env!("CARGO_PKG_VERSION"))).as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            null(),
+            null(),
+            0,
+        ))?;
+        check(WinHttpSetTimeouts(session.0, ms, ms, ms, ms))?;
+        let connection = handle(WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0))?;
+        let request = handle(WinHttpOpenRequest(
+            connection.0,
+            null(),
+            wide(&format!("/{path}")).as_ptr(),
+            null(),
+            null(),
+            null(),
+            WINHTTP_FLAG_SECURE,
+        ))?;
+        check(WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0))?;
+        check(WinHttpReceiveResponse(request.0, null_mut()))?;
+        let mut status = 0u32;
+        let mut length = 4u32;
+        check(WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&raw mut status).cast(),
+            &mut length,
+            null_mut(),
+        ))?;
+        if status != 200 {
+            return Err(format!("GitHub HTTP {status}"));
+        }
+        let mut data = Vec::new();
+        let mut buf = vec![0u8; 65536];
+        loop {
+            if start.elapsed() > timeout {
+                return Err("Update request timed out".into());
+            }
+            let mut count = 0;
+            check(WinHttpReadData(
+                request.0,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut count,
+            ))?;
+            if count == 0 {
+                return Ok(data);
+            }
+            if data.len() as u64 + u64::from(count) > limit {
+                return Err("Update response too large".into());
+            }
+            data.extend_from_slice(&buf[..count as usize]);
+        }
+    }
+}
+
+#[cfg(not(windows))]
 fn get(url: &str, seconds: u64, limit: u64) -> Result<Vec<u8>, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(seconds)))

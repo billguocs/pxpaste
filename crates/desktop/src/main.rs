@@ -67,9 +67,7 @@ use crate::dashboard::{
     DEVELOPER_PROFILE_URL,
 };
 use crate::dock::{view_dock, DockMessage};
-use crate::hotkeys::{
-    validate_shortcut_edit, CaptureShortcutStatus, HotkeyAction, NativeHotkeys, ShortcutEditError,
-};
+use crate::hotkeys::{validate_shortcut_edit, CaptureShortcutStatus, HotkeyAction, NativeHotkeys};
 use crate::i18n::tr;
 use crate::longshot::{view_longshot, LongshotMessage, LongshotViewState};
 use crate::onboarding::FirstUseGuide;
@@ -1076,9 +1074,9 @@ impl DesktopApp {
         let Some(dash_id) = self.dashboard_window_id else {
             return;
         };
-        let on_history = matches!(
+        let needs_thumbs = matches!(
             self.windows.get(&dash_id),
-            Some(WindowKind::Dashboard(d)) if d.active_tab == DashboardTab::History
+            Some(WindowKind::Dashboard(d)) if matches!(d.active_tab,DashboardTab::History|DashboardTab::Studio)
         );
         let fresh = self.build_dashboard_state();
         if let Some(WindowKind::Dashboard(existing)) = self.windows.get_mut(&dash_id) {
@@ -1100,15 +1098,12 @@ impl DesktopApp {
                 .iter()
                 .any(|entry| entry.document_id == existing.selected_doc_id)
             {
-                if existing.selected_doc_id != fresh.selected_doc_id {
-                    existing.barcodes.clear();
-                    existing.barcode_status = None;
-                }
-                existing.selected_doc_id = fresh.selected_doc_id;
+                existing.select_studio_doc(fresh.selected_doc_id);
             }
+            existing.studio_page = existing.studio_page.min(existing.studio_pages() - 1);
         }
         self.refresh_pin_thumbs(dash_id);
-        if on_history {
+        if needs_thumbs {
             if matches!(self.windows.get(&dash_id), Some(WindowKind::Dashboard(d)) if d.showing_recently_deleted)
             {
                 self.refresh_recently_deleted(dash_id);
@@ -2185,6 +2180,27 @@ impl DesktopApp {
         }
     }
 
+    fn save_dashboard_settings(&mut self, cfg: AppSettings) -> Result<AppSettings, String> {
+        validate_shortcut_edit(&cfg.shortcuts).map_err(|e| e.message(&cfg.language))?;
+        let Some(hk) = &mut self.hotkeys else {
+            if cfg.shortcuts != self.state.settings.read().shortcuts {
+                return Err(tr(
+                    &cfg.language,
+                    "系统全局快捷键不可用",
+                    "Global shortcuts unavailable",
+                )
+                .into());
+            }
+            return ops::save_settings(&self.state, cfg);
+        };
+        hk.set_context_escape_active(false);
+        let result = hk.commit_bindings(&cfg.shortcuts, &cfg.language, || {
+            ops::save_settings(&self.state, cfg.clone())
+        });
+        self.sync_context_escape();
+        result
+    }
+
     fn handle_dashboard_message(
         &mut self,
         win_id: window::Id,
@@ -2246,6 +2262,9 @@ impl DesktopApp {
             DashboardMessage::SelectTab(tab) => {
                 let mut load_thumbs = false;
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    if d.active_tab != tab {
+                        d.history_thumbs.clear();
+                    }
                     d.active_tab = tab;
                     d.deleting_group = None;
                     d.pin_preview = None;
@@ -2256,7 +2275,7 @@ impl DesktopApp {
                         d.recently_deleted.clear();
                         d.history_thumbs.clear();
                     }
-                    if tab == DashboardTab::History {
+                    if matches!(tab, DashboardTab::History | DashboardTab::Studio) {
                         load_thumbs = d.history_thumbs.is_empty();
                     } else {
                         d.history_thumbs.clear();
@@ -2617,13 +2636,16 @@ impl DesktopApp {
             }
 
             // Studio handlers
+            DashboardMessage::StudioPage(page) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.studio_page = page.min(d.studio_pages() - 1);
+                }
+                self.refresh_history_thumbs(win_id);
+                Task::none()
+            }
             DashboardMessage::SelectStudioDoc(did) => {
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
-                    if d.selected_doc_id != did {
-                        d.barcodes.clear();
-                        d.barcode_status = None;
-                    }
-                    d.selected_doc_id = did;
+                    d.select_studio_doc(did);
                 }
                 Task::none()
             }
@@ -3239,15 +3261,14 @@ impl DesktopApp {
                 if let Some(env) = env {
                     let mut cfg = self.state.settings.read().clone();
                     apply_sync_envelope(&mut cfg, &env);
-                    if let Ok(saved) = ops::save_settings(&self.state, cfg) {
-                        if let Some(ref mut hk) = self.hotkeys {
-                            hk.apply_shortcuts(&saved.shortcuts);
+                    match self.save_dashboard_settings(cfg) {
+                        Err(e) => set_toast(self, e),
+                        Ok(saved) => {
+                            self.sync_tray_and_language(&saved);
+                            self.sync_theme_everywhere(&saved.theme_mode);
+                            self.refresh_open_dashboard();
+                            set_toast(self, "Applied merged sync settings".into());
                         }
-                        self.sync_context_escape();
-                        self.sync_tray_and_language(&saved);
-                        self.sync_theme_everywhere(&saved.theme_mode);
-                        self.refresh_open_dashboard();
-                        set_toast(self, "Applied merged sync settings".into());
                     }
                 }
                 Task::none()
@@ -3499,39 +3520,10 @@ impl DesktopApp {
                     }
                     _ => return Task::none(),
                 };
-                let (history_limit_changed, shortcuts_changed) = {
-                    let current = self.state.settings.read();
-                    (
-                        updated.capture_history_limit != current.capture_history_limit,
-                        updated.shortcuts != current.shortcuts,
-                    )
-                };
-                if shortcuts_changed {
-                    if let Err(error) = validate_shortcut_edit(&updated.shortcuts) {
-                        let (message, shortcut) = match error {
-                            ShortcutEditError::Invalid(shortcut) => (
-                                tr(&updated.language, "快捷键格式无效", "Invalid shortcut"),
-                                shortcut,
-                            ),
-                            ShortcutEditError::Duplicate(shortcut) => (
-                                tr(
-                                    &updated.language,
-                                    "PxPaste 内已有操作使用同一快捷键",
-                                    "Another PxPaste action already uses this shortcut",
-                                ),
-                                shortcut,
-                            ),
-                        };
-                        set_toast(self, format!("{message}: {shortcut}"));
-                        return Task::none();
-                    }
-                }
-                match ops::save_settings(&self.state, updated) {
+                let history_limit_changed = updated.capture_history_limit
+                    != self.state.settings.read().capture_history_limit;
+                match self.save_dashboard_settings(updated) {
                     Ok(saved) => {
-                        if let Some(ref mut hk) = self.hotkeys {
-                            hk.apply_shortcuts(&saved.shortcuts);
-                        }
-                        self.sync_context_escape();
                         self.sync_tray_and_language(&saved);
                         self.sync_theme_everywhere(&saved.theme_mode);
                         if history_limit_changed {
