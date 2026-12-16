@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use chrono::{Local, NaiveDate, TimeDelta};
 use iced::widget::{
     button, checkbox, column, container, image as iced_image, mouse_area, rich_text, row,
-    scrollable, slider, span, text, text_input, Space,
+    scrollable, slider, span, text, text_editor, text_input, Space,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 use pxpaste_app::ops::DiagnosticsSnapshot;
@@ -151,7 +151,7 @@ pub enum DashboardMessage {
     StudioPage(usize),
     SelectStudioDoc(String),
     RunOcr,
-    OcrTextChanged(String),
+    OcrTextAction(text_editor::Action),
     SelectTtsVoice(String),
     SpeakOcrText,
     StopSpeaking,
@@ -262,7 +262,10 @@ pub struct DashboardState {
     // Studio state
     pub studio_page: usize,
     pub selected_doc_id: String,
-    pub ocr_text: String,
+    pub ocr_text: text_editor::Content,
+    pub ocr_rev: u64,
+    pub ocr_running: bool,
+    pub ocr_status: String,
     pub tts_voices: Vec<TtsVoiceInfo>,
     pub selected_voice: String,
     pub barcode_formats: Vec<BarcodeFormatInfo>,
@@ -272,6 +275,8 @@ pub struct DashboardState {
     pub ai_kind: AiTaskKind,
     pub ai_target_lang: String,
     pub ai_status: String,
+    pub ai_running: bool,
+    pub ai_rev: u64,
     pub translation_doc: Option<TranslationDocument>,
     pub table_doc: Option<TableDocument>,
     pub structured_doc: Option<StructuredDocument>,
@@ -358,7 +363,10 @@ impl DashboardState {
             toast: None,
             studio_page: 0,
             selected_doc_id,
-            ocr_text: String::new(),
+            ocr_text: text_editor::Content::new(),
+            ocr_rev: 0,
+            ocr_running: false,
+            ocr_status: String::new(),
             tts_voices,
             selected_voice: String::new(),
             barcode_formats,
@@ -368,10 +376,12 @@ impl DashboardState {
             ai_kind: AiTaskKind::Translate,
             ai_target_lang: "en".into(),
             ai_status: String::new(),
+            ai_running: false,
+            ai_rev: 0,
             translation_doc: None,
             table_doc: None,
             structured_doc: None,
-            formula_input: r"\frac{-b \pm \sqrt{b^2 - 4ac}}{2a}".into(),
+            formula_input: String::new(),
             formula_conv: None,
             preview_rev: 0,
             preview_format: ExportFormat::Jpeg,
@@ -446,11 +456,24 @@ impl DashboardState {
         if self.selected_doc_id != id {
             self.barcodes.clear();
             self.barcode_status = None;
-            self.translation_doc = None;
+            self.ocr_rev += 1;
+            self.ocr_text = text_editor::Content::new();
+            self.ocr_status.clear();
+            self.invalidate_ai_result();
+            self.pdf_page_count = None;
             self.preview_handle = None;
             self.preview_bytes = None;
             self.selected_doc_id = id;
         }
+    }
+    pub fn invalidate_ai_result(&mut self) {
+        self.ai_rev += 1;
+        self.ai_status.clear();
+        self.translation_doc = None;
+        self.table_doc = None;
+        self.structured_doc = None;
+        self.formula_input.clear();
+        self.formula_conv = None;
     }
     pub fn visible_history_entries(&self) -> impl Iterator<Item = &HistoryEntry> {
         let active = (!self.showing_recently_deleted)
@@ -2078,13 +2101,17 @@ fn view_recently_deleted(st: &DashboardState) -> Element<'_, DashboardMessage> {
 fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
     let lang = &st.settings.language;
     let header = column![
-        text(tr(lang, "OCR、条码识别与 AI 工作台", "OCR, Barcode & AI Studio"))
-            .size(20)
-            .style(txt_primary),
         text(tr(
             lang,
-            "离线 OCR、13 种二维码/工业条码、TTS 语音导出、AI 结构化转换、编码压缩预览与分页 PDF。",
-            "Offline OS OCR, 13-format barcodes, TTS WAV export, AI structured editors, encoding preview, and paginated PDF.",
+            "OCR、条码识别与 AI 工作台",
+            "OCR, Barcode & AI Studio"
+        ))
+        .size(20)
+        .style(txt_primary),
+        text(tr(
+            lang,
+            "先选一张截图，再提取文字、翻译或转换格式。",
+            "Choose a screenshot, then extract, translate, or convert its content.",
         ))
         .size(12.5)
         .style(txt_muted),
@@ -2182,64 +2209,60 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
         doc_row = doc_row.push(nav).push(tiles);
     }
 
-    // OCR + TTS Card
+    let has_source = !st.selected_doc_id.is_empty();
+    let ocr_text = st.ocr_text.text();
+    let has_text = !ocr_text.trim().is_empty();
+    let ocr_action = row![
+        button(text(if st.ocr_running {
+            tr(lang, "正在识别…", "Recognizing…")
+        } else {
+            tr(lang, "提取文字", "Extract Text")
+        }))
+        .on_press_maybe((has_source && !st.ocr_running).then_some(DashboardMessage::RunOcr)),
+        button(text(tr(lang, "复制全文", "Copy All")))
+            .on_press_maybe(has_text.then_some(DashboardMessage::CopyText(ocr_text))),
+        text(st.ocr_status.as_str()).size(12).style(txt_secondary),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
     let mut voice_row = row![
+        button(text(tr(lang, "朗读", "Speak")))
+            .on_press_maybe(has_text.then_some(DashboardMessage::SpeakOcrText)),
         dash_btn(
-            tr(lang, "执行离线 OCR", "Run Offline OCR"),
-            true,
+            tr(lang, "停止朗读", "Stop Speaking"),
             false,
-            DashboardMessage::RunOcr,
+            false,
+            DashboardMessage::StopSpeaking
         ),
-        dash_btn(
-            tr(lang, "朗读", "Speak"),
-            false,
-            false,
-            DashboardMessage::SpeakOcrText,
-        ),
-        dash_btn(
-            tr(lang, "停止", "Stop"),
-            false,
-            false,
-            DashboardMessage::StopSpeaking,
-        ),
-        dash_btn(
-            tr(lang, "导出 WAV", "Save WAV"),
-            false,
-            false,
-            DashboardMessage::ExportTtsWav,
-        ),
+        button(text(tr(lang, "导出 WAV", "Save WAV")))
+            .on_press_maybe(has_text.then_some(DashboardMessage::ExportTtsWav)),
     ]
     .spacing(6);
     for v in st.tts_voices.iter().take(3) {
         voice_row = voice_row.push(dash_btn(
             v.name.clone(),
-            v.name == st.selected_voice,
+            v.id == st.selected_voice,
             false,
-            DashboardMessage::SelectTtsVoice(v.name.clone()),
+            DashboardMessage::SelectTtsVoice(v.id.clone()),
         ));
     }
-
     let ocr_card = card(
         column![
-            text(tr(
-                lang,
-                "离线 OCR 与文本转语音 (TTS)",
-                "Offline OCR & Text-to-Speech"
-            ))
-            .size(14)
-            .style(txt_primary),
-            voice_row,
-            text_input(
-                tr(
+            text(tr(lang, "离线 OCR", "Offline OCR"))
+                .size(14)
+                .style(txt_primary),
+            ocr_action,
+            text_editor(&st.ocr_text)
+                .placeholder(tr(
                     lang,
-                    "识别结果将显示在这里（可编辑后复制或导出 WAV）...",
-                    "Recognized text appears here (editable for copy & TTS export)...",
-                ),
-                &st.ocr_text,
-            )
-            .on_input(DashboardMessage::OcrTextChanged)
-            .padding([8, 10])
-            .size(13),
+                    "识别结果可在这里编辑、选择和复制。",
+                    "Edit, select, or copy recognized text here."
+                ))
+                .on_action(DashboardMessage::OcrTextAction)
+                .height(Length::Fixed(142.0))
+                .padding(8)
+                .size(13),
+            voice_row,
         ]
         .spacing(8),
     );
@@ -2313,65 +2336,92 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
         );
     }
 
-    // AI Workbench Card
+    // Keep the local and online paths explicit before the user starts recognition.
+    let provider = &st.settings.ai_provider;
+    let online = provider.mode == "openai_compatible";
+    let provider_ready = pxpaste_app::ai_service::check_provider(st.ai_kind, provider).is_ok();
+    let translate = st.ai_kind == AiTaskKind::Translate;
+    let mut ai_actions = row![
+        button(text(if st.ai_running {
+            tr(lang, "正在处理…", "Working…")
+        } else if online {
+            tr(lang, "发送截图并识别", "Send Screenshot & Recognize")
+        } else {
+            tr(lang, "从本地 OCR 提取", "Extract from Local OCR")
+        }))
+        .on_press_maybe(
+            (has_source
+                && provider_ready
+                && !st.ai_running
+                && (!translate || !st.ai_target_lang.trim().is_empty()))
+            .then_some(DashboardMessage::RunAiTask)
+        ),
+        text(st.ai_status.as_str()).size(12).style(txt_accent),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if translate {
+        ai_actions = ai_actions.push(
+            text_input(
+                tr(lang, "目标语言，如 en", "Target language, e.g. en"),
+                &st.ai_target_lang,
+            )
+            .on_input(DashboardMessage::AiTargetLangChanged)
+            .width(Length::Fixed(155.0))
+            .padding([4, 8])
+            .size(12),
+        );
+    }
+    let provider_note = if online && provider_ready {
+        tr(lang, "在线模式：只有点击识别才会把当前截图发送给已配置的服务。", "Online mode: clicking Recognize sends the selected screenshot to your configured provider.")
+    } else if online {
+        tr(
+            lang,
+            "请在设置中填写并保存服务地址、模型及 API Key。",
+            "Set and save the endpoint, model, and API key in Settings.",
+        )
+    } else if !provider_ready {
+        tr(lang, "图片翻译和公式识别需要在线服务。手动输入 LaTeX 仍可离线转换。", "Image translation and formula recognition need an online provider. You can still convert typed LaTeX offline.")
+    } else {
+        tr(
+            lang,
+            "离线模式：仅用 OCR 文本粗略整理，不会发送截图。",
+            "Offline mode: simple formatting from OCR text; the screenshot stays on this device.",
+        )
+    };
     let mut ai_col = column![
-        row![
-            text(tr(
-                lang,
-                "AI 翻译、表格、文档与公式工作台",
-                "AI Translation, Table, Document & Formula Workbench"
-            ))
+        text(tr(lang, "AI 工作台", "AI Workbench"))
             .size(14)
             .style(txt_primary),
-            Space::new().width(Length::Fill),
-            text(if st.ai_status.is_empty() {
-                tr(lang, "就绪", "Ready")
-            } else {
-                st.ai_status.as_str()
-            })
-            .size(12)
-            .style(txt_accent),
-        ]
-        .align_y(Alignment::Center),
         row![
             dash_btn(
                 tr(lang, "翻译", "Translate"),
-                st.ai_kind == AiTaskKind::Translate,
+                translate,
                 false,
-                DashboardMessage::SelectAiKind(AiTaskKind::Translate),
+                DashboardMessage::SelectAiKind(AiTaskKind::Translate)
             ),
             dash_btn(
-                tr(lang, "表格 (XLSX/CSV)", "Table (XLSX/CSV)"),
+                tr(lang, "表格", "Table"),
                 st.ai_kind == AiTaskKind::Table,
                 false,
-                DashboardMessage::SelectAiKind(AiTaskKind::Table),
+                DashboardMessage::SelectAiKind(AiTaskKind::Table)
             ),
             dash_btn(
-                tr(lang, "文档 (DOCX/MD/TeX)", "Document (DOCX/MD/TeX)"),
+                tr(lang, "文档", "Document"),
                 st.ai_kind == AiTaskKind::Document,
                 false,
-                DashboardMessage::SelectAiKind(AiTaskKind::Document),
+                DashboardMessage::SelectAiKind(AiTaskKind::Document)
             ),
             dash_btn(
-                tr(lang, "公式 (OMML/Typst)", "Formula (OMML/Typst)"),
+                tr(lang, "公式", "Formula"),
                 st.ai_kind == AiTaskKind::Formula,
                 false,
-                DashboardMessage::SelectAiKind(AiTaskKind::Formula),
-            ),
-            text_input("en / zh-Hans", &st.ai_target_lang)
-                .on_input(DashboardMessage::AiTargetLangChanged)
-                .width(Length::Fixed(86.0))
-                .padding([4, 8])
-                .size(12),
-            dash_btn(
-                tr(lang, "开始识别", "Run Recognition"),
-                true,
-                false,
-                DashboardMessage::RunAiTask,
+                DashboardMessage::SelectAiKind(AiTaskKind::Formula)
             ),
         ]
-        .spacing(6)
-        .align_y(Alignment::Center),
+        .spacing(6),
+        text(provider_note).size(12).style(txt_muted),
+        ai_actions,
     ]
     .spacing(8);
 
@@ -2635,8 +2685,8 @@ fn view_studio(st: &DashboardState) -> Element<'_, DashboardMessage> {
         header,
         card(doc_row),
         ocr_card,
-        card(bc_col),
         card(ai_col),
+        card(bc_col),
         row![card(enc_col), card(pdf_col),].spacing(12),
     ]
     .spacing(14)
@@ -3450,11 +3500,14 @@ fn view_settings<'a>(
                 &st.settings.ai_provider.model,
                 DashboardMessage::AiModelChanged,
             ),
-            labeled_input(
+            text_input(
                 tr(lang, "API Key（仅本地保存）", "API Key (local only)"),
                 &st.settings.ai_provider.api_key,
-                DashboardMessage::AiKeyChanged,
-            ),
+            )
+            .secure(true)
+            .on_input(DashboardMessage::AiKeyChanged)
+            .padding([8, 10])
+            .size(13),
             row![
                 Space::new().width(Length::Fill),
                 dash_btn(

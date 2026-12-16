@@ -18,6 +18,9 @@ mod windows_tts;
 #[cfg(target_os = "macos")]
 mod macos_backend;
 
+#[cfg(target_os = "macos")]
+mod macos_ocr;
+
 #[derive(Debug, Error)]
 pub enum PlatformError {
     #[error("screen capture failed: {0}")]

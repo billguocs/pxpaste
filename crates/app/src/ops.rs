@@ -769,12 +769,25 @@ pub fn run_ai_task(
     kind: AiTaskKind,
     doc_id: &str,
     target_lang: &str,
+    provider: &pxpaste_core::settings::AiProviderConfig,
 ) -> Result<AiTaskRecord, String> {
     let doc = state.get_or_load_document(doc_id)?;
     let rev = doc.revision();
-    let provider = state.settings.read().ai_provider.clone();
-    let cache_key = format!("{}:{target_lang}", provider.mode);
-
+    let language = state.settings.read().ocr_language.clone();
+    crate::ai_service::check_provider(kind, provider)?;
+    let target_lang = target_lang.trim();
+    if kind == AiTaskKind::Translate && target_lang.is_empty() {
+        return Err("Choose a target language.".into());
+    }
+    // Include settings affecting the result, but never put credentials in cache keys.
+    let cache_key = serde_json::json!([
+        provider.mode,
+        provider.endpoint_url,
+        provider.model,
+        language,
+        target_lang
+    ])
+    .to_string();
     let (task, cache_hit) = state.ai_tasks.lock().start_or_reuse(
         kind,
         doc_id.to_string(),
@@ -787,23 +800,15 @@ pub fn run_ai_task(
     }
 
     let composited = composite_document(&doc);
-    let ocr_fallback = if provider.mode != "openai_compatible" {
-        let lang = state.settings.read().ocr_language.clone();
+    let outcome = if provider.mode == "openai_compatible" {
+        execute_ai_task(kind, &composited, None, target_lang, provider)
+    } else {
         state
             .platform
-            .recognize_text_offline(&composited, &lang)
-            .ok()
-    } else {
-        None
+            .recognize_text_offline(&composited, &language)
+            .map_err(|err| err.to_string())
+            .and_then(|ocr| execute_ai_task(kind, &composited, Some(&ocr), target_lang, provider))
     };
-
-    let outcome = execute_ai_task(
-        kind,
-        &composited,
-        ocr_fallback.as_ref(),
-        target_lang,
-        &provider,
-    );
     state
         .ai_tasks
         .lock()
