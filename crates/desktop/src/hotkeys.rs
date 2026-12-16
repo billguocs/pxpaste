@@ -82,14 +82,16 @@ impl NativeHotkeys {
         }
     }
 
-    pub fn apply_shortcuts(&mut self, shortcuts: &ShortcutSettings) {
+    pub fn suspend(&mut self) {
         self.set_context_escape_active(false);
         if !self.registered.is_empty() {
             let _ = self.manager.unregister_all(&self.registered);
             self.registered.clear();
             self.id_to_action.clear();
         }
-
+    }
+    pub fn apply_shortcuts(&mut self, shortcuts: &ShortcutSettings) {
+        self.suspend();
         self.rejected_shortcuts.clear();
         self.capture_status = CaptureShortcutStatus::Disabled;
         for (action, raw) in bindings(shortcuts) {
@@ -184,6 +186,57 @@ pub fn validate_shortcut_edit(shortcuts: &ShortcutSettings) -> Result<(), Shortc
     Ok(())
 }
 
+pub fn recorded_key(
+    physical: iced::keyboard::key::Physical,
+    mods: iced::keyboard::Modifiers,
+) -> Option<String> {
+    use iced::keyboard::key::{Code as K, Physical};
+    let Physical::Code(code) = physical else {
+        return Some(String::new());
+    };
+    if matches!(
+        code,
+        K::ControlLeft
+            | K::ControlRight
+            | K::AltLeft
+            | K::AltRight
+            | K::ShiftLeft
+            | K::ShiftRight
+            | K::SuperLeft
+            | K::SuperRight
+    ) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if mods.control() {
+        parts.push("Ctrl");
+    }
+    if mods.logo() {
+        parts.push(if cfg!(target_os = "macos") {
+            "Cmd"
+        } else {
+            "Win"
+        });
+    }
+    if mods.alt() {
+        parts.push(if cfg!(target_os = "macos") {
+            "Option"
+        } else {
+            "Alt"
+        });
+    }
+    if mods.shift() {
+        parts.push("Shift");
+    }
+    let name = format!("{code:?}");
+    parts.push(
+        name.strip_prefix("Key")
+            .or_else(|| name.strip_prefix("Digit"))
+            .unwrap_or(&name),
+    );
+    Some(parts.join("+"))
+}
+
 pub fn parse_hotkey(spec: &str) -> Result<HotKey, String> {
     let mut mods = Modifiers::empty();
     let mut key_code: Option<Code> = None;
@@ -260,6 +313,30 @@ fn parse_code(token: &str) -> Option<Code> {
         "f11" => Some(Code::F11),
         "f12" => Some(Code::F12),
         "space" => Some(Code::Space),
+        "enter" => Some(Code::Enter),
+        "tab" => Some(Code::Tab),
+        "backspace" => Some(Code::Backspace),
+        "delete" => Some(Code::Delete),
+        "insert" => Some(Code::Insert),
+        "home" => Some(Code::Home),
+        "end" => Some(Code::End),
+        "pageup" => Some(Code::PageUp),
+        "pagedown" => Some(Code::PageDown),
+        "arrowup" => Some(Code::ArrowUp),
+        "arrowdown" => Some(Code::ArrowDown),
+        "arrowleft" => Some(Code::ArrowLeft),
+        "arrowright" => Some(Code::ArrowRight),
+        "minus" => Some(Code::Minus),
+        "equal" => Some(Code::Equal),
+        "comma" => Some(Code::Comma),
+        "period" => Some(Code::Period),
+        "slash" => Some(Code::Slash),
+        "backslash" => Some(Code::Backslash),
+        "semicolon" => Some(Code::Semicolon),
+        "quote" => Some(Code::Quote),
+        "backquote" => Some(Code::Backquote),
+        "bracketleft" => Some(Code::BracketLeft),
+        "bracketright" => Some(Code::BracketRight),
         "escape" | "esc" => Some(Code::Escape),
         "printscreen" | "prtsc" => Some(Code::PrintScreen),
         _ => None,
@@ -270,6 +347,24 @@ fn parse_code(token: &str) -> Option<Code> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn recording_uses_physical_keys_and_ignores_modifiers_alone() {
+        use iced::keyboard::{
+            key::{Code as K, Physical},
+            Modifiers as M,
+        };
+        assert_eq!(recorded_key(Physical::Code(K::ShiftLeft), M::SHIFT), None);
+        for (key, name) in [
+            (K::KeyA, "A"),
+            (K::Digit2, "2"),
+            (K::F12, "F12"),
+            (K::ArrowUp, "ArrowUp"),
+        ] {
+            let shortcut = recorded_key(Physical::Code(key), M::CTRL | M::SHIFT).unwrap();
+            assert_eq!(shortcut, format!("Ctrl+Shift+{name}"));
+            assert!(parse_hotkey(&shortcut).is_ok());
+        }
+    }
     #[test]
     fn parses_windows_and_macos_default_shortcuts() {
         let win = parse_hotkey("Ctrl+Shift+1").expect("Ctrl+Shift+1");

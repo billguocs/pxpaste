@@ -3401,10 +3401,13 @@ dependencies = [
  "pxpaste-platform",
  "raw-window-handle",
  "rfd",
+ "ring",
  "serde_json",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "ureq",
  "windows-sys 0.61.2",
  "winresource",
 ]

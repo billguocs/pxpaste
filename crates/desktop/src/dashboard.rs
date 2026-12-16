@@ -24,9 +24,10 @@ use pxpaste_media::pdf::PdfPagePreset;
 use pxpaste_media::recorder::RecordingSegmentManifest;
 use pxpaste_platform::{PermissionState, TtsVoiceInfo};
 
-use crate::hotkeys::CaptureShortcutStatus;
+use crate::hotkeys::{CaptureShortcutStatus, HotkeyAction};
 use crate::i18n::{is_en, tr};
 use crate::theme_ui::{is_light_mode, palette};
+use crate::updates::Status as UpdateStatus;
 
 const HISTORY_PAGE_SIZE: usize = 12;
 pub const DEVELOPER_PROFILE_URL: &str = "https://github.com/billguocs";
@@ -195,6 +196,10 @@ pub enum DashboardMessage {
     CancelHistoryCleanup,
     HistoryCleanupFinished(Result<(usize, std::path::PathBuf), String>),
     UndoHistoryRemoval,
+    RecordShortcut(HotkeyAction),
+    CheckUpdate,
+    InstallUpdate,
+    AutoCheckChanged(bool),
     ScCaptureChanged(String),
     ScCaptureCopyChanged(String),
     ScPinClipChanged(String),
@@ -514,7 +519,11 @@ impl DashboardState {
     }
 }
 
-pub fn view_dashboard(st: &DashboardState) -> Element<'_, DashboardMessage> {
+pub fn view_dashboard<'a>(
+    st: &'a DashboardState,
+    recording: Option<HotkeyAction>,
+    update: &'a UpdateStatus,
+) -> Element<'a, DashboardMessage> {
     let lang = &st.settings.language;
     let light = is_light_mode(&st.settings.theme_mode);
     let pal = palette(light);
@@ -731,11 +740,69 @@ pub fn view_dashboard(st: &DashboardState) -> Element<'_, DashboardMessage> {
         DashboardTab::History => view_history(st),
         DashboardTab::Studio => view_studio(st),
         DashboardTab::Tools => view_tools(st),
-        DashboardTab::Settings => view_settings(st),
+        DashboardTab::Settings => view_settings(st, recording),
         DashboardTab::About => view_about(lang, light),
     };
 
     let mut content_col = column![].spacing(12).width(Length::Fill);
+    if st.active_tab == DashboardTab::About
+        || matches!(
+            update,
+            UpdateStatus::Available(_) | UpdateStatus::Downloading
+        )
+    {
+        let (message, action) = match update {
+            UpdateStatus::Idle => (
+                tr(lang, "软件更新", "Software update").to_owned(),
+                Some(DashboardMessage::CheckUpdate),
+            ),
+            UpdateStatus::Checking => (
+                tr(lang, "正在检查更新…", "Checking for updates…").into(),
+                None,
+            ),
+            UpdateStatus::Current => (
+                tr(lang, "已是最新版本", "Up to date").into(),
+                Some(DashboardMessage::CheckUpdate),
+            ),
+            UpdateStatus::Available(r) => (
+                format!(
+                    "{} {} · {}",
+                    tr(lang, "发现新版本", "New version"),
+                    r.version,
+                    tr(lang, "安装后自动重启", "Restarts after installation")
+                ),
+                Some(DashboardMessage::InstallUpdate),
+            ),
+            UpdateStatus::Downloading => (
+                tr(
+                    lang,
+                    "正在下载安装包并校验…",
+                    "Downloading and verifying installer…",
+                )
+                .into(),
+                None,
+            ),
+            UpdateStatus::Error(e) => (
+                format!("{} · {e}", tr(lang, "更新失败", "Update failed")),
+                Some(DashboardMessage::CheckUpdate),
+            ),
+        };
+        let mut line = row![text(message)
+            .size(13)
+            .style(txt_primary)
+            .width(Length::Fill)]
+        .align_y(Alignment::Center)
+        .spacing(8);
+        if let Some(msg) = action {
+            let label = if matches!(msg, DashboardMessage::InstallUpdate) {
+                tr(lang, "下载并安装", "Download & Install")
+            } else {
+                tr(lang, "检查更新", "Check for Updates")
+            };
+            line = line.push(dash_btn(label, true, false, msg));
+        }
+        content_col = content_col.push(card(line));
+    }
     if let Some(ref toast) = st.toast {
         content_col = content_col.push(
             container(text(toast.as_str()).size(12.5).color(Color::WHITE))
@@ -2782,7 +2849,10 @@ fn view_about(lang: &str, light: bool) -> Element<'_, DashboardMessage> {
     )
 }
 
-fn view_settings(st: &DashboardState) -> Element<'_, DashboardMessage> {
+fn view_settings<'a>(
+    st: &'a DashboardState,
+    recording: Option<HotkeyAction>,
+) -> Element<'a, DashboardMessage> {
     let lang = &st.settings.language;
     let sc = &st.settings.shortcuts;
 
@@ -2937,35 +3007,80 @@ fn view_settings(st: &DashboardState) -> Element<'_, DashboardMessage> {
         .spacing(10),
     );
 
+    let shortcut = |label: &'static str,
+                    value: &'a str,
+                    change: fn(String) -> DashboardMessage,
+                    action: HotkeyAction|
+     -> Element<'a, DashboardMessage> {
+        let active = recording == Some(action);
+        let field: Element<'a, DashboardMessage> = if active {
+            row![
+                text(label).width(180).size(12.5).style(txt_secondary),
+                text(tr(
+                    lang,
+                    "请按组合键 · Esc 取消",
+                    "Press shortcut · Esc cancels"
+                ))
+                .size(12.5)
+                .style(txt_primary)
+                .width(Length::Fill)
+            ]
+            .spacing(10)
+            .into()
+        } else {
+            labeled_input(label, value, change)
+        };
+        row![
+            field,
+            dash_btn(
+                if active {
+                    tr(lang, "取消", "Cancel")
+                } else {
+                    tr(lang, "录制", "Record")
+                },
+                active,
+                false,
+                DashboardMessage::RecordShortcut(action)
+            )
+        ]
+        .align_y(Alignment::Center)
+        .spacing(8)
+        .into()
+    };
     let hotkeys_card = card(
         column![
             text(tr(lang, "全局快捷键", "Global Hotkeys"))
                 .size(14)
                 .style(txt_primary),
-            labeled_input(
+            shortcut(
                 tr(lang, "区域截图", "Capture Region"),
                 &sc.capture,
                 DashboardMessage::ScCaptureChanged,
+                HotkeyAction::Capture,
             ),
-            labeled_input(
+            shortcut(
                 tr(lang, "截图并复制", "Capture & Copy"),
                 &sc.capture_and_copy,
                 DashboardMessage::ScCaptureCopyChanged,
+                HotkeyAction::CaptureAndCopy,
             ),
-            labeled_input(
+            shortcut(
                 tr(lang, "剪贴板贴图", "Pin Clipboard"),
                 &sc.pin_clipboard,
                 DashboardMessage::ScPinClipChanged,
+                HotkeyAction::PinClipboard,
             ),
-            labeled_input(
+            shortcut(
                 tr(lang, "恢复上次关闭贴图", "Restore Last Closed"),
                 &sc.restore_last_closed,
                 DashboardMessage::ScRestoreChanged,
+                HotkeyAction::RestoreLastClosed,
             ),
-            labeled_input(
+            shortcut(
                 tr(lang, "显示 / 隐藏分组贴图", "Toggle Group Pins"),
                 &sc.toggle_pins_visibility,
                 DashboardMessage::ScToggleChanged,
+                HotkeyAction::TogglePinsVisibility,
             ),
             if st.rejected_shortcuts.is_empty() {
                 text(capture_shortcut_status_text(lang, st.capture_shortcut_status))
@@ -3059,6 +3174,14 @@ fn view_settings(st: &DashboardState) -> Element<'_, DashboardMessage> {
             ]
             .spacing(10)
             .align_y(Alignment::Center),
+            checkbox(st.settings.auto_update_check)
+                .label(tr(
+                    lang,
+                    "启动时及每天自动检查更新",
+                    "Check for updates at startup and daily"
+                ))
+                .on_toggle(DashboardMessage::AutoCheckChanged)
+                .text_size(12.5),
             checkbox(st.settings.restore_pins_on_startup)
                 .label(tr(
                     lang,

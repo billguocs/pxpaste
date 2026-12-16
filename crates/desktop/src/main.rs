@@ -16,6 +16,7 @@ mod single_instance;
 mod theme_ui;
 mod tool_size;
 mod tray;
+mod updates;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -150,6 +151,11 @@ enum WindowKind {
 
 #[derive(Debug, Clone)]
 enum Message {
+    CaptureKey(window::Id, keyboard::key::Physical, keyboard::Modifiers),
+    LostFocus(window::Id),
+    CheckUpdate,
+    UpdateChecked(Result<Option<updates::Release>, String>),
+    PackageReady(Result<Arc<updates::Package>, String>),
     NativeSignal(NativeSignal),
     StartCapture {
         capture_and_copy: bool,
@@ -247,6 +253,8 @@ struct DesktopApp {
     state: Arc<AppState>,
     tray: Option<NativeTray>,
     hotkeys: Option<NativeHotkeys>,
+    recording_key: Option<HotkeyAction>,
+    update_status: updates::Status,
     first_use_guide: FirstUseGuide,
     windows: HashMap<window::Id, WindowKind>,
     overlay_window_id: Option<window::Id>,
@@ -306,6 +314,8 @@ impl DesktopApp {
             state: app_state,
             tray,
             hotkeys,
+            recording_key: None,
+            update_status: updates::Status::Idle,
             first_use_guide,
             windows: HashMap::new(),
             overlay_window_id: None,
@@ -324,6 +334,9 @@ impl DesktopApp {
 
         let mut boot_tasks: Vec<Task<Message>> = Vec::new();
 
+        if settings.auto_update_check {
+            boot_tasks.push(Task::done(Message::CheckUpdate));
+        }
         app.close_session_pins();
         // Restore open pins from previous session if configured
         for pin in ops::startup_pins_to_restore(&app.state) {
@@ -381,6 +394,21 @@ impl DesktopApp {
             }),
         ];
 
+        if self.state.settings.read().auto_update_check {
+            subs.push(time::every(Duration::from_secs(86400)).map(|_| Message::CheckUpdate));
+        }
+        if self.recording_key.is_some() {
+            subs.push(event::listen_with(|event, _, id| match event {
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    physical_key,
+                    modifiers,
+                    repeat: false,
+                    ..
+                }) => Some(Message::CaptureKey(id, physical_key, modifiers)),
+                Event::Window(window::Event::Unfocused) => Some(Message::LostFocus(id)),
+                _ => None,
+            }));
+        }
         // Track pointer hover enter/leave on Pin windows so pressing Esc immediately closes the hovered Pin.
         if !self.pin_windows.is_empty() {
             subs.push(event::listen_with(|ev, _status, win_id| match ev {
@@ -398,11 +426,12 @@ impl DesktopApp {
         let history_active = self.dashboard_window_id.is_some_and(|id| {
             matches!(self.windows.get(&id), Some(WindowKind::Dashboard(d)) if d.active_tab == DashboardTab::History && !d.showing_recently_deleted)
         });
-        if self.overlay_window_id.is_some()
-            || self.longshot_window_id.is_some()
-            || !self.pin_windows.is_empty()
-            || (cfg!(target_os = "macos") && self.dashboard_window_id.is_some())
-            || history_active
+        if self.recording_key.is_none()
+            && (self.overlay_window_id.is_some()
+                || self.longshot_window_id.is_some()
+                || !self.pin_windows.is_empty()
+                || (cfg!(target_os = "macos") && self.dashboard_window_id.is_some())
+                || history_active)
         {
             subs.push(event::listen_with(|event, status, win_id| {
                 match (event, status) {
@@ -603,7 +632,29 @@ impl DesktopApp {
         })
     }
 
+    fn stop_key_recording(&mut self) {
+        if self.recording_key.take().is_none() {
+            return;
+        }
+        if let Some(hk) = &mut self.hotkeys {
+            hk.apply_shortcuts(&self.state.settings.read().shortcuts);
+        }
+        self.sync_context_escape();
+        let status = self.capture_shortcut_status();
+        let rejected = self.rejected_shortcuts().to_vec();
+        if let Some(WindowKind::Dashboard(d)) = self
+            .dashboard_window_id
+            .and_then(|id| self.windows.get_mut(&id))
+        {
+            d.capture_shortcut_status = status;
+            d.rejected_shortcuts = rejected;
+        }
+    }
+
     fn sync_context_escape(&mut self) {
+        if self.recording_key.is_some() {
+            return;
+        }
         let active = self.hovered_pin_window.is_some() || self.auto_scrolling_longshot().is_some();
         if let Some(hotkeys) = &mut self.hotkeys {
             hotkeys.set_context_escape_active(active);
@@ -2102,7 +2153,50 @@ impl DesktopApp {
             }
         };
 
+        if !matches!(msg, DashboardMessage::RecordShortcut(_)) {
+            self.stop_key_recording();
+        }
         match msg {
+            DashboardMessage::RecordShortcut(action) => {
+                if self.recording_key == Some(action) {
+                    self.stop_key_recording();
+                } else {
+                    if self.recording_key.is_none() {
+                        if let Some(hk) = &mut self.hotkeys {
+                            hk.suspend();
+                        }
+                    }
+                    self.recording_key = Some(action);
+                    if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                        d.toast = None;
+                    }
+                    return operation::focus(iced::widget::Id::new("shortcut-recorder"));
+                }
+                Task::none()
+            }
+            DashboardMessage::AutoCheckChanged(enabled) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.settings.auto_update_check = enabled;
+                }
+                Task::none()
+            }
+            DashboardMessage::CheckUpdate => self.update(Message::CheckUpdate),
+            DashboardMessage::InstallUpdate => {
+                let updates::Status::Available(release) = &self.update_status else {
+                    return Task::none();
+                };
+                if self.busy_for_update() {
+                    let msg = self.update_busy_text();
+                    set_toast(self, msg);
+                    return Task::none();
+                }
+                let release = release.clone();
+                self.update_status = updates::Status::Downloading;
+                Task::perform(
+                    background_update(move || updates::download(release)),
+                    Message::PackageReady,
+                )
+            }
             DashboardMessage::SelectTab(tab) => {
                 let mut load_thumbs = false;
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
@@ -3382,8 +3476,113 @@ impl DesktopApp {
         }
     }
 
+    fn busy_for_update(&self) -> bool {
+        self.state.active_recording.lock().is_some()
+            || self.exporting_session.is_some()
+            || self.overlay_window_id.is_some()
+            || self.longshot_window_id.is_some()
+            || self.committing
+            || self.recording_after_close.is_some()
+            || self.longshot_starting
+    }
+
+    fn update_busy_text(&self) -> String {
+        tr(
+            &self.state.settings.read().language,
+            "请先完成截图、录屏或导出，再安装更新",
+            "Finish capture, recording or export before updating",
+        )
+        .into()
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::CheckUpdate => {
+                if matches!(
+                    self.update_status,
+                    updates::Status::Checking | updates::Status::Downloading
+                ) {
+                    return Task::none();
+                }
+                self.update_status = updates::Status::Checking;
+                Task::perform(background_update(updates::check), Message::UpdateChecked)
+            }
+            Message::UpdateChecked(result) => {
+                self.update_status = match result {
+                    Ok(Some(r)) => updates::Status::Available(r),
+                    Ok(None) => updates::Status::Current,
+                    Err(e) => updates::Status::Error(e),
+                };
+                Task::none()
+            }
+            Message::PackageReady(result) => {
+                let result = result.and_then(|package| {
+                    if self.busy_for_update() {
+                        return Err(self.update_busy_text());
+                    }
+                    updates::install(package)
+                });
+                match result {
+                    Ok(()) => self.update(Message::Quit),
+                    Err(e) => {
+                        self.update_status = updates::Status::Error(e);
+                        if let Some(WindowKind::Dashboard(d)) = self
+                            .dashboard_window_id
+                            .and_then(|id| self.windows.get_mut(&id))
+                        {
+                            d.active_tab = DashboardTab::About;
+                        }
+                        Task::none()
+                    }
+                }
+            }
+            Message::LostFocus(id) => {
+                if Some(id) == self.dashboard_window_id {
+                    self.stop_key_recording();
+                }
+                Task::none()
+            }
+            Message::CaptureKey(id, key, mods) => {
+                if Some(id) != self.dashboard_window_id {
+                    return Task::none();
+                }
+                let Some(action) = self.recording_key else {
+                    return Task::none();
+                };
+                let Some(value) = hotkeys::recorded_key(key, mods) else {
+                    return Task::none();
+                };
+                if value == "Escape" {
+                    self.stop_key_recording();
+                    return Task::none();
+                }
+                if hotkeys::parse_hotkey(&value).is_err() {
+                    if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&id) {
+                        d.toast = Some(
+                            tr(
+                                &d.settings.language,
+                                "不支持此按键，请换一个组合键",
+                                "Unsupported key. Try another shortcut.",
+                            )
+                            .into(),
+                        );
+                    }
+                    return Task::none();
+                }
+                self.stop_key_recording();
+                let change = match action {
+                    HotkeyAction::Capture => DashboardMessage::ScCaptureChanged,
+                    HotkeyAction::CaptureAndCopy => DashboardMessage::ScCaptureCopyChanged,
+                    HotkeyAction::PinClipboard => DashboardMessage::ScPinClipChanged,
+                    HotkeyAction::RestoreLastClosed => DashboardMessage::ScRestoreChanged,
+                    HotkeyAction::TogglePinsVisibility => DashboardMessage::ScToggleChanged,
+                    HotkeyAction::ContextEscape => return Task::none(),
+                };
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&id) {
+                    d.toast = None;
+                }
+                self.handle_dashboard_message(id, change(value))
+            }
             Message::NativeSignal(sig) => match sig {
                 NativeSignal::TrayCapture => self.update(Message::StartCapture {
                     capture_and_copy: false,
@@ -4693,6 +4892,9 @@ impl DesktopApp {
             }
 
             Message::WindowCloseRequested(win_id) => {
+                if Some(win_id) == self.dashboard_window_id {
+                    self.stop_key_recording();
+                }
                 if self.recording_bar_id() == Some(win_id) {
                     return self.update(Message::StopRecordingNow);
                 }
@@ -4729,6 +4931,9 @@ impl DesktopApp {
             }
 
             Message::WindowClosed(win_id) => {
+                if Some(win_id) == self.dashboard_window_id {
+                    self.stop_key_recording();
+                }
                 if self.recording_bar_id() == Some(win_id) {
                     return self.update(Message::StopRecordingNow);
                 }
@@ -5121,7 +5326,8 @@ impl DesktopApp {
                 view_dock(lang_static).map(move |m| Message::Dock(window_id, m))
             }
             Some(WindowKind::Dashboard(d)) => {
-                view_dashboard(d).map(move |m| Message::Dashboard(window_id, m))
+                view_dashboard(d, self.recording_key, &self.update_status)
+                    .map(move |m| Message::Dashboard(window_id, m))
             }
             Some(WindowKind::Longshot(ls)) => {
                 view_longshot(ls).map(move |m| Message::Longshot(window_id, m))
@@ -5229,6 +5435,17 @@ fn live_frames(source: &ops::LiveSource) -> mpsc::Receiver<Message> {
         }
     });
     rx
+}
+
+async fn background_update<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = iced::futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    rx.await
+        .unwrap_or_else(|_| Err("Update interrupted".into()))
 }
 
 async fn scan_barcodes_in_background(

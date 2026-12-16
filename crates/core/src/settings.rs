@@ -205,6 +205,8 @@ pub struct AppSettings {
     pub language: String,
     #[serde(default = "default_theme_mode")]
     pub theme_mode: String,
+    #[serde(default = "default_true")]
+    pub auto_update_check: bool,
     pub shortcuts: ShortcutSettings,
     pub default_export_format: ExportFormat,
     pub jpeg_quality: u8,
@@ -239,6 +241,7 @@ impl Default for AppSettings {
         Self {
             language: default_language(),
             theme_mode: default_theme_mode(),
+            auto_update_check: true,
             shortcuts: ShortcutSettings::default(),
             default_export_format: ExportFormat::Png,
             jpeg_quality: 92,
