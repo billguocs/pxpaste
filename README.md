@@ -24,7 +24,7 @@ PxPaste 是一款适用于 Windows 和 macOS 的桌面工具，支持截图、�
 
 - **`crates/core`** 负责混合 DPI 多屏坐标映射、负坐标副屏和透明遮罩。提供不可变的 `ImageDocument`、源像素坐标标注、最多 200 步撤销与重做、纯 Rust 软件合成、贴图分组与恢复、SQLite 和原子文件存储、可取消的 AI 任务和按白名单进行的三方配置合并。
 - **`crates/media`** 使用 `rxing` 解码 13 种二维码和工业条码格式，提供智能擦除、自动马赛克、横向和纵向长截图拼接及回退裁剪。支持分段录屏、GIF/WebP/MP4 导出、编码预览和 PDF 1.4 分页导出。表格可导出为 CSV 或 XLSX，文档可导出为 Markdown、LaTeX 或 DOCX，公式可转换为 LaTeX、MathML、Typst、AsciiMath 或 Word OMML，也支持翻译回填。
-- **`crates/platform`** 提供各平台的原生接口。Windows 使用 DXGI 桌面复制与 GDI 回退、每显示器 DPI v2、DWM 窗口吸附、UI Automation 控件吸附、`PrintWindow` 实时捕获、WinRT OCR 和语音合成、WASAPI 回环录音。macOS 使用 CoreGraphics、AppKit 剪贴板和语音合成，以及系统录屏权限。
+- **`crates/platform`** 提供各平台的原生接口。Windows 使用 DXGI 桌面复制与 GDI 回退、每显示器 DPI v2、DWM 窗口吸附、UI Automation 控件吸附、`PrintWindow` 实时捕获、WinRT OCR 和语音合成、WASAPI 回环录音。macOS 使用 CoreGraphics、Vision 离线 OCR、AppKit 剪贴板和语音合成，以及系统录屏权限。
 - **`crates/app`** 提供共享应用状态 `AppState`、在工作线程中运行的截图会话、过期结果丢弃、贴图与分组、工作台、长截图、录屏、AI 服务和命令行入口。
 - **`crates/desktop`（`pxpaste`）** 使用 Rust 和 Iced 0.14 实现截图、贴图、悬浮工具栏、主面板、长截图和录屏窗口。提供原生托盘、全局快捷键、文件对话框和中英双语界面，并支持 `--ocr`、`--decode-barcode`、`--capture`、`--pin-clipboard` 和 `--dashboard` 等命令行参数。
 

@@ -40,7 +40,7 @@ use pxpaste_app::capture::{
 };
 use pxpaste_app::ops::{self, RecordingSummary};
 use pxpaste_app::state::{downscale_rgba_fit, resolve_data_dir, AppState};
-use pxpaste_core::ai_tasks::AiTaskKind;
+use pxpaste_core::ai_tasks::{AiTaskKind, AiTaskRecord};
 use pxpaste_core::annotation::{AnnotationKind, AnnotationObject};
 use pxpaste_core::compositor::composite_document;
 use pxpaste_core::document::RgbaImage;
@@ -207,6 +207,8 @@ enum Message {
     Dashboard(window::Id, DashboardMessage),
     DashboardSavePathPicked(String, Option<PathBuf>),
     DashboardStudioResult(String),
+    DashboardOcrFinished(window::Id, u64, Result<OcrResult, String>),
+    DashboardAiFinished(window::Id, u64, Result<AiTaskRecord, String>),
     DashboardBarcodesFinished {
         win_id: window::Id,
         doc_id: Option<String>,
@@ -2649,9 +2651,13 @@ impl DesktopApp {
                 }
                 Task::none()
             }
-            DashboardMessage::OcrTextChanged(txt) => {
+            DashboardMessage::OcrTextAction(action) => {
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
-                    d.ocr_text = txt;
+                    if matches!(&action, iced::widget::text_editor::Action::Edit(_)) {
+                        d.ocr_rev += 1;
+                        d.ocr_status.clear();
+                    }
+                    d.ocr_text.perform(action);
                 }
                 Task::none()
             }
@@ -2662,33 +2668,30 @@ impl DesktopApp {
                 Task::none()
             }
             DashboardMessage::RunOcr => {
-                let doc_id = match self.windows.get(&win_id) {
-                    Some(WindowKind::Dashboard(d)) => d.selected_doc_id.clone(),
-                    _ => return Task::none(),
+                let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) else {
+                    return Task::none();
                 };
-                if doc_id.is_empty() {
-                    set_toast(self, "Select a capture document first".into());
+                if d.ocr_running || d.selected_doc_id.is_empty() {
                     return Task::none();
                 }
-                match ops::recognize_document_ocr(&self.state, &doc_id, None) {
-                    Ok(res) => {
-                        let count = res.lines.len();
-                        if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
-                            d.ocr_text = res.full_text;
-                        }
-                        set_toast(self, format!("OCR done ({count} lines)"));
-                    }
-                    Err(e) => set_toast(self, e),
-                }
-                Task::none()
+                d.ocr_running = true;
+                d.ocr_status.clear();
+                let rev = d.ocr_rev;
+                let doc_id = d.selected_doc_id.clone();
+                let state = Arc::clone(&self.state);
+                Task::perform(
+                    studio_background(move || ops::recognize_document_ocr(&state, &doc_id, None)),
+                    move |result| Message::DashboardOcrFinished(win_id, rev, result),
+                )
             }
             DashboardMessage::SpeakOcrText => {
                 let (txt, voice) = match self.windows.get(&win_id) {
-                    Some(WindowKind::Dashboard(d)) => {
-                        (d.ocr_text.clone(), d.selected_voice.clone())
-                    }
+                    Some(WindowKind::Dashboard(d)) => (d.ocr_text.text(), d.selected_voice.clone()),
                     _ => return Task::none(),
                 };
+                if txt.trim().is_empty() {
+                    return Task::none();
+                }
                 let v_opt = (!voice.is_empty()).then_some(voice);
                 match self.state.platform.speak_text(&txt, v_opt.as_deref()) {
                     Ok(()) => set_toast(self, "Speaking...".into()),
@@ -2703,11 +2706,12 @@ impl DesktopApp {
             }
             DashboardMessage::ExportTtsWav => {
                 let (txt, voice) = match self.windows.get(&win_id) {
-                    Some(WindowKind::Dashboard(d)) => {
-                        (d.ocr_text.clone(), d.selected_voice.clone())
-                    }
+                    Some(WindowKind::Dashboard(d)) => (d.ocr_text.text(), d.selected_voice.clone()),
                     _ => return Task::none(),
                 };
+                if txt.trim().is_empty() {
+                    return Task::none();
+                }
                 let app_state = Arc::clone(&self.state);
                 Task::perform(
                     async move {
@@ -2777,80 +2781,77 @@ impl DesktopApp {
                 )
             }
             DashboardMessage::CopyText(txt) => {
-                let _ = self.state.platform.clipboard_write_text(&txt);
-                set_toast(self, "Copied text".into());
+                let lang = self.state.settings.read().language.clone();
+                let message = match self.state.platform.clipboard_write_text(&txt) {
+                    Ok(()) => tr(&lang, "文字已复制", "Text copied").to_string(),
+                    Err(error) => format!("{} · {error}", tr(&lang, "复制失败", "Copy failed")),
+                };
+                set_toast(self, message);
                 Task::none()
             }
             DashboardMessage::SelectAiKind(kind) => {
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
-                    d.ai_kind = kind;
+                    if d.ai_kind != kind {
+                        d.invalidate_ai_result();
+                        d.ai_kind = kind;
+                    }
                 }
                 Task::none()
             }
             DashboardMessage::AiTargetLangChanged(val) => {
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
-                    d.ai_target_lang = val;
+                    if d.ai_target_lang != val {
+                        d.invalidate_ai_result();
+                        d.ai_target_lang = val;
+                    }
                 }
                 Task::none()
             }
             DashboardMessage::RunAiTask => {
-                let (kind, doc_id, target) = match self.windows.get(&win_id) {
-                    Some(WindowKind::Dashboard(d)) => (
-                        d.ai_kind,
-                        d.selected_doc_id.clone(),
-                        d.ai_target_lang.clone(),
-                    ),
-                    _ => return Task::none(),
+                let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) else {
+                    return Task::none();
                 };
-                if doc_id.is_empty() {
-                    set_toast(self, "Select a document first".into());
+                if d.ai_running || d.selected_doc_id.is_empty() {
                     return Task::none();
                 }
-                match ops::run_ai_task(&self.state, kind, &doc_id, &target) {
-                    Ok(rec) => {
-                        if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
-                            d.ai_status = format!("{:?} ({})", rec.status, rec.provider_label);
-                            if let Some(val) = rec.result_json {
-                                match kind {
-                                    AiTaskKind::Translate => {
-                                        d.translation_doc =
-                                            serde_json::from_value::<TranslationDocument>(val).ok();
-                                    }
-                                    AiTaskKind::Table => {
-                                        d.table_doc =
-                                            serde_json::from_value::<TableDocument>(val).ok();
-                                    }
-                                    AiTaskKind::Document => {
-                                        d.structured_doc =
-                                            serde_json::from_value::<StructuredDocument>(val).ok();
-                                    }
-                                    AiTaskKind::Formula => {
-                                        if let Ok(conv) =
-                                            serde_json::from_value::<
-                                                pxpaste_media::exporters::FormulaConversions,
-                                            >(val)
-                                        {
-                                            d.formula_input = conv.latex.clone();
-                                            d.formula_conv = Some(conv);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => set_toast(self, e),
+                let provider = self.state.settings.read().ai_provider.clone();
+                if provider != d.settings.ai_provider {
+                    d.ai_status = tr(
+                        &d.settings.language,
+                        "请先保存 AI 服务设置。",
+                        "Save AI provider settings first.",
+                    )
+                    .into();
+                    return Task::none();
                 }
-                Task::none()
+                let kind = d.ai_kind;
+                let target = d.ai_target_lang.clone();
+                let doc_id = d.selected_doc_id.clone();
+                d.invalidate_ai_result();
+                d.ai_running = true;
+                let rev = d.ai_rev;
+                let state = Arc::clone(&self.state);
+                Task::perform(
+                    studio_background(move || {
+                        ops::run_ai_task(&state, kind, &doc_id, &target, &provider)
+                    }),
+                    move |result| Message::DashboardAiFinished(win_id, rev, result),
+                )
             }
             DashboardMessage::FormulaInputChanged(v) => {
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.ai_rev += 1;
+                    d.ai_status.clear();
+                    d.formula_conv = None;
                     d.formula_input = v;
                 }
                 Task::none()
             }
             DashboardMessage::ConvertFormula => {
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
-                    d.formula_conv = Some(convert_formula(&d.formula_input));
+                    if !d.formula_input.trim().is_empty() {
+                        d.formula_conv = Some(convert_formula(&d.formula_input));
+                    }
                 }
                 Task::none()
             }
@@ -3183,7 +3184,7 @@ impl DesktopApp {
                 let (did, txt) = match self.windows.get(&win_id) {
                     Some(WindowKind::Dashboard(d)) => (
                         (!d.selected_doc_id.is_empty()).then(|| d.selected_doc_id.clone()),
-                        (!d.ocr_text.is_empty()).then(|| d.ocr_text.clone()),
+                        (!d.ocr_text.is_empty()).then(|| d.ocr_text.text()),
                     ),
                     _ => return Task::none(),
                 };
@@ -3474,24 +3475,28 @@ impl DesktopApp {
             DashboardMessage::AiModeSelected(m) => {
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
                     d.settings.ai_provider.mode = m;
+                    d.invalidate_ai_result();
                 }
                 Task::none()
             }
             DashboardMessage::AiUrlChanged(v) => {
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
                     d.settings.ai_provider.endpoint_url = v;
+                    d.invalidate_ai_result();
                 }
                 Task::none()
             }
             DashboardMessage::AiModelChanged(v) => {
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
                     d.settings.ai_provider.model = v;
+                    d.invalidate_ai_result();
                 }
                 Task::none()
             }
             DashboardMessage::AiKeyChanged(v) => {
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
                     d.settings.ai_provider.api_key = v;
+                    d.invalidate_ai_result();
                 }
                 Task::none()
             }
@@ -4387,6 +4392,84 @@ impl DesktopApp {
                             d.toast = Some(msg);
                         }
                     }
+                }
+                Task::none()
+            }
+            Message::DashboardOcrFinished(win_id, rev, result) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.ocr_running = false;
+                    if rev != d.ocr_rev {
+                        return Task::none();
+                    }
+                    let lang = &d.settings.language;
+                    d.ocr_status = match result {
+                        Ok(ocr) if ocr.full_text.trim().is_empty() => {
+                            tr(lang, "未识别到文字", "No text found").into()
+                        }
+                        Ok(ocr) => {
+                            d.ocr_text =
+                                iced::widget::text_editor::Content::with_text(&ocr.full_text);
+                            format!(
+                                "{} · {}",
+                                tr(lang, "识别完成", "Text extracted"),
+                                ocr.engine_name
+                            )
+                        }
+                        Err(error) => format!(
+                            "{} · {error}",
+                            tr(lang, "文字识别失败", "Text recognition failed")
+                        ),
+                    };
+                }
+                Task::none()
+            }
+            Message::DashboardAiFinished(win_id, rev, result) => {
+                if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
+                    d.ai_running = false;
+                    if rev != d.ai_rev {
+                        return Task::none();
+                    }
+                    let result = result.and_then(|rec| {
+                        rec.result_json.ok_or_else(|| {
+                            rec.error.unwrap_or_else(|| "No recognition result.".into())
+                        })
+                    });
+                    let result = result.and_then(|value| {
+                        match d.ai_kind {
+                            AiTaskKind::Translate => {
+                                d.translation_doc = Some(
+                                    serde_json::from_value::<TranslationDocument>(value)
+                                        .map_err(|e| e.to_string())?,
+                                )
+                            }
+                            AiTaskKind::Table => {
+                                d.table_doc = Some(
+                                    serde_json::from_value::<TableDocument>(value)
+                                        .map_err(|e| e.to_string())?,
+                                )
+                            }
+                            AiTaskKind::Document => {
+                                d.structured_doc = Some(
+                                    serde_json::from_value::<StructuredDocument>(value)
+                                        .map_err(|e| e.to_string())?,
+                                )
+                            }
+                            AiTaskKind::Formula => {
+                                let output: pxpaste_media::exporters::FormulaConversions =
+                                    serde_json::from_value(value).map_err(|e| e.to_string())?;
+                                d.formula_input = output.latex.clone();
+                                d.formula_conv = Some(output);
+                            }
+                        }
+                        Ok(())
+                    });
+                    let lang = &d.settings.language;
+                    d.ai_status = match result {
+                        Ok(()) => tr(lang, "处理完成", "Complete").into(),
+                        Err(error) => {
+                            format!("{} · {error}", tr(lang, "处理失败", "Recognition failed"))
+                        }
+                    };
                 }
                 Task::none()
             }
@@ -5582,6 +5665,17 @@ async fn background_update<T: Send + 'static>(
     });
     rx.await
         .unwrap_or_else(|_| Err("Update interrupted".into()))
+}
+
+async fn studio_background<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = iced::futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    rx.await
+        .unwrap_or_else(|_| Err("Worker was interrupted.".into()))
 }
 
 async fn scan_barcodes_in_background(

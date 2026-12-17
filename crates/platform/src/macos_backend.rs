@@ -402,15 +402,10 @@ impl PlatformBackend for MacOsBackend {
 
     fn recognize_text_offline(
         &self,
-        _image: &RgbaImage,
+        image: &RgbaImage,
         language_hint: &str,
     ) -> PlatformResult<OcrResult> {
-        Ok(OcrResult {
-            language: language_hint.to_string(),
-            engine_name: "macOS Vision (native harness)".to_string(),
-            full_text: String::new(),
-            lines: Vec::new(),
-        })
+        crate::macos_ocr::recognize(image, language_hint)
     }
 
     fn available_ocr_languages(&self) -> Vec<String> {

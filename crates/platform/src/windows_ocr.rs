@@ -6,10 +6,29 @@ use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Security::Cryptography::CryptographicBuffer;
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
 use crate::{PlatformError, PlatformResult};
 
+// Studio OCR runs on a worker thread; pin and CLI callers may already have an apartment.
+struct ComApartment(bool);
+
+impl ComApartment {
+    fn enter() -> Self {
+        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 pub fn available_ocr_languages() -> Vec<String> {
+    let _com = ComApartment::enter();
     let Ok(langs) = OcrEngine::AvailableRecognizerLanguages() else {
         return Vec::new();
     };
@@ -36,6 +55,7 @@ pub fn recognize_text_winrt(image: &RgbaImage, language_hint: &str) -> PlatformR
         });
     }
 
+    let _com = ComApartment::enter();
     let engine = build_ocr_engine(language_hint)?;
     let lang_tag = engine
         .RecognizerLanguage()

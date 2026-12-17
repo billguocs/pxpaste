@@ -1,199 +1,130 @@
 use base64::Engine as _;
 use pxpaste_core::ai_tasks::AiTaskKind;
 use pxpaste_core::document::RgbaImage;
-use pxpaste_core::geometry::LogicalRect;
 use pxpaste_core::settings::AiProviderConfig;
 use pxpaste_media::exporters::{
-    convert_formula, DocNode, StructuredDocument, TableCell, TableDocument, TranslationBlock,
+    convert_formula, DocNode, FormulaConversions, StructuredDocument, TableCell, TableDocument,
     TranslationDocument,
 };
 use pxpaste_media::ocr::OcrResult;
 use serde_json::json;
 
-/// Executes an AI recognition or translation task using either:
-/// - `"offline_local"`: deterministic local OCR-backed structuring (verifies full edit & export pipeline offline)
-/// - `"openai_compatible"`: OpenAI-compatible Vision/Chat HTTP API using the composited image
+/// Whether a Studio action can run with the saved provider settings.
+pub fn check_provider(kind: AiTaskKind, provider: &AiProviderConfig) -> Result<(), String> {
+    if provider.mode == "openai_compatible" {
+        if provider.api_key.trim().is_empty()
+            || provider.endpoint_url.trim().is_empty()
+            || provider.model.trim().is_empty()
+        {
+            return Err("Set the endpoint, model, and API key in Settings.".into());
+        }
+    } else if matches!(kind, AiTaskKind::Translate | AiTaskKind::Formula) {
+        return Err("Image translation and formula recognition require an online provider.".into());
+    }
+    Ok(())
+}
+
 pub fn execute_ai_task(
     kind: AiTaskKind,
     composited_img: &RgbaImage,
-    ocr_fallback: Option<&OcrResult>,
+    ocr: Option<&OcrResult>,
     target_lang: &str,
     provider: &AiProviderConfig,
 ) -> Result<serde_json::Value, String> {
-    if provider.mode == "openai_compatible" && !provider.api_key.trim().is_empty() {
-        return execute_openai_compatible(kind, composited_img, target_lang, provider);
-    }
-    Ok(execute_offline_local(kind, ocr_fallback, target_lang))
+    check_provider(kind, provider)?;
+    let value = if provider.mode == "openai_compatible" {
+        execute_openai_compatible(kind, composited_img, target_lang, provider)?
+    } else {
+        execute_offline_local(kind, ocr)?
+    };
+    validate_result(kind, &value)?;
+    Ok(value)
+}
+
+fn validate_result(kind: AiTaskKind, value: &serde_json::Value) -> Result<(), String> {
+    let invalid = |e: serde_json::Error| format!("Invalid recognition result: {e}");
+    let has_content = match kind {
+        AiTaskKind::Translate => serde_json::from_value::<TranslationDocument>(value.clone())
+            .map_err(invalid)?
+            .blocks
+            .iter()
+            .any(|block| !block.translated_text.trim().is_empty()),
+        AiTaskKind::Table => {
+            let table = serde_json::from_value::<TableDocument>(value.clone()).map_err(invalid)?;
+            // Export uses the declared dimensions to allocate a grid.
+            if table.rows.saturating_mul(table.cols) > 1_000_000
+                || table.cells.iter().any(|cell| {
+                    cell.row >= table.rows
+                        || cell.col >= table.cols
+                        || cell.row_span == 0
+                        || cell.col_span == 0
+                        || cell.row_span > table.rows - cell.row
+                        || cell.col_span > table.cols - cell.col
+                })
+            {
+                return Err("Invalid table dimensions or cell positions.".into());
+            }
+            !table.cells.is_empty()
+        }
+        AiTaskKind::Document => !serde_json::from_value::<StructuredDocument>(value.clone())
+            .map_err(invalid)?
+            .nodes
+            .is_empty(),
+        AiTaskKind::Formula => !serde_json::from_value::<FormulaConversions>(value.clone())
+            .map_err(invalid)?
+            .latex
+            .trim()
+            .is_empty(),
+    };
+    has_content
+        .then_some(())
+        .ok_or_else(|| "No content recognized.".into())
 }
 
 fn execute_offline_local(
     kind: AiTaskKind,
     ocr: Option<&OcrResult>,
-    target_lang: &str,
-) -> serde_json::Value {
-    match kind {
-        AiTaskKind::Translate => {
-            let blocks: Vec<TranslationBlock> = match ocr {
-                Some(res) if !res.lines.is_empty() => res
-                    .lines
-                    .iter()
-                    .enumerate()
-                    .map(|(i, line)| TranslationBlock {
-                        id: format!("blk-{i}"),
-                        bounds: line.bounds,
-                        source_text: line.text.clone(),
-                        translated_text: format!("[{target_lang}] {}", line.text),
-                        is_rtl: target_lang.starts_with("ar") || target_lang.starts_with("he"),
-                        overflow_warning: false,
-                    })
-                    .collect(),
-                _ => vec![TranslationBlock {
-                    id: "blk-0".to_string(),
-                    bounds: LogicalRect::new(16.0, 16.0, 220.0, 32.0),
-                    source_text: "Sample text (configure AI provider for live translation)"
-                        .to_string(),
-                    translated_text: format!("[{target_lang}] Sample translated output"),
-                    is_rtl: false,
-                    overflow_warning: false,
-                }],
-            };
-            let doc = TranslationDocument {
-                source_lang: ocr
-                    .map(|o| o.language.clone())
-                    .unwrap_or_else(|| "auto".into()),
-                target_lang: target_lang.to_string(),
-                blocks,
-            };
-            serde_json::to_value(doc).unwrap_or_default()
-        }
+) -> Result<serde_json::Value, String> {
+    let lines = ocr
+        .into_iter()
+        .flat_map(|result| &result.lines)
+        .filter(|line| !line.text.trim().is_empty());
+    let value = match kind {
         AiTaskKind::Table => {
             let mut cells = Vec::new();
-            let mut rows = 0usize;
-            let mut cols = 2usize;
-            if let Some(res) = ocr {
-                for (r_idx, line) in res.lines.iter().enumerate() {
-                    let parts: Vec<String> = if line.words.len() >= 2 {
-                        line.words.iter().map(|w| w.text.clone()).collect()
-                    } else {
-                        line.text
-                            .split_whitespace()
-                            .map(|s| s.to_string())
-                            .collect()
-                    };
-                    cols = cols.max(parts.len());
-                    for (c_idx, val) in parts.into_iter().enumerate() {
-                        cells.push(TableCell {
-                            row: r_idx,
-                            col: c_idx,
-                            row_span: 1,
-                            col_span: 1,
-                            is_header: r_idx == 0,
-                            value: val,
-                        });
-                    }
-                    rows += 1;
-                }
+            let mut rows = 0;
+            let mut cols = 0;
+            for (row, line) in lines.enumerate() {
+                let parts: Vec<&str> = if line.words.len() >= 2 {
+                    line.words.iter().map(|word| word.text.as_str()).collect()
+                } else {
+                    line.text.split_whitespace().collect()
+                };
+                rows = row + 1;
+                cols = cols.max(parts.len());
+                cells.extend(parts.into_iter().enumerate().map(|(col, value)| TableCell {
+                    row,
+                    col,
+                    row_span: 1,
+                    col_span: 1,
+                    is_header: false,
+                    value: value.to_string(),
+                }));
             }
-            if rows == 0 {
-                rows = 2;
-                cols = 3;
-                cells = vec![
-                    TableCell {
-                        row: 0,
-                        col: 0,
-                        row_span: 1,
-                        col_span: 1,
-                        is_header: true,
-                        value: "ID".into(),
-                    },
-                    TableCell {
-                        row: 0,
-                        col: 1,
-                        row_span: 1,
-                        col_span: 1,
-                        is_header: true,
-                        value: "Item".into(),
-                    },
-                    TableCell {
-                        row: 0,
-                        col: 2,
-                        row_span: 1,
-                        col_span: 1,
-                        is_header: true,
-                        value: "Value".into(),
-                    },
-                    TableCell {
-                        row: 1,
-                        col: 0,
-                        row_span: 1,
-                        col_span: 1,
-                        is_header: false,
-                        value: "001".into(),
-                    },
-                    TableCell {
-                        row: 1,
-                        col: 1,
-                        row_span: 1,
-                        col_span: 1,
-                        is_header: false,
-                        value: "Sample Row".into(),
-                    },
-                    TableCell {
-                        row: 1,
-                        col: 2,
-                        row_span: 1,
-                        col_span: 1,
-                        is_header: false,
-                        value: "100.00".into(),
-                    },
-                ];
-            }
-            serde_json::to_value(TableDocument { rows, cols, cells }).unwrap_or_default()
+            serde_json::to_value(TableDocument { rows, cols, cells })
         }
-        AiTaskKind::Document => {
-            let mut nodes = Vec::new();
-            if let Some(res) = ocr {
-                for (idx, line) in res.lines.iter().enumerate() {
-                    if idx == 0 {
-                        nodes.push(DocNode::Heading {
-                            level: 1,
-                            text: line.text.clone(),
-                            bounds: Some(line.bounds),
-                        });
-                    } else {
-                        nodes.push(DocNode::Paragraph {
-                            text: line.text.clone(),
-                            bounds: Some(line.bounds),
-                        });
-                    }
-                }
-            }
-            if nodes.is_empty() {
-                nodes.push(DocNode::Heading {
-                    level: 1,
-                    text: "Recognized Document".into(),
-                    bounds: None,
-                });
-                nodes.push(DocNode::Paragraph {
-                    text: "Edit nodes here and export to Markdown, LaTeX, or DOCX.".into(),
-                    bounds: None,
-                });
-            }
-            serde_json::to_value(StructuredDocument {
-                title: "PxPaste Document".into(),
-                nodes,
-            })
-            .unwrap_or_default()
-        }
-        AiTaskKind::Formula => {
-            let latex = ocr
-                .and_then(|o| {
-                    (!o.full_text.trim().is_empty()).then(|| o.full_text.trim().to_string())
+        AiTaskKind::Document => serde_json::to_value(StructuredDocument {
+            title: "PxPaste Document".into(),
+            nodes: lines
+                .map(|line| DocNode::Paragraph {
+                    text: line.text.clone(),
+                    bounds: Some(line.bounds),
                 })
-                .unwrap_or_else(|| r"\frac{-b \pm \sqrt{b^2 - 4ac}}{2a}".to_string());
-            serde_json::to_value(convert_formula(&latex)).unwrap_or_default()
-        }
-    }
+                .collect(),
+        }),
+        _ => return Err("This task requires an online provider.".into()),
+    };
+    value.map_err(|e| e.to_string())
 }
 
 fn execute_openai_compatible(
@@ -244,8 +175,11 @@ fn execute_openai_compatible(
 
     let payload_str = serde_json::to_string(&body).map_err(|e| e.to_string())?;
     let mut resp = agent
-        .post(&provider.endpoint_url)
-        .header("Authorization", &format!("Bearer {}", provider.api_key))
+        .post(provider.endpoint_url.trim())
+        .header(
+            "Authorization",
+            &format!("Bearer {}", provider.api_key.trim()),
+        )
         .header("Content-Type", "application/json")
         .send(payload_str)
         .map_err(|e| format!("AI provider request failed: {e}"))?;
@@ -269,7 +203,7 @@ fn execute_openai_compatible(
             .trim_start_matches("```")
             .trim_end_matches("```")
             .trim();
-        return Ok(serde_json::to_value(convert_formula(cleaned)).unwrap_or_default());
+        return serde_json::to_value(convert_formula(cleaned)).map_err(|e| e.to_string());
     }
 
     let cleaned = content
@@ -279,4 +213,50 @@ fn execute_openai_compatible(
         .trim_end_matches("```")
         .trim();
     serde_json::from_str(cleaned).map_err(|e| format!("AI provider returned non-JSON payload: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_local_ocr_never_produces_demo_results() {
+        let image = RgbaImage::new(1, 1, vec![0; 4]);
+        let provider = AiProviderConfig::default();
+        for kind in [
+            AiTaskKind::Table,
+            AiTaskKind::Document,
+            AiTaskKind::Translate,
+            AiTaskKind::Formula,
+        ] {
+            assert!(execute_ai_task(kind, &image, None, "en", &provider).is_err());
+        }
+    }
+
+    #[test]
+    fn incomplete_online_settings_do_not_fall_back_to_local() {
+        let provider = AiProviderConfig {
+            mode: "openai_compatible".into(),
+            api_key: " ".into(),
+            ..Default::default()
+        };
+        assert!(check_provider(AiTaskKind::Table, &provider).is_err());
+    }
+
+    #[test]
+    fn malformed_or_oversized_results_cannot_enter_cache() {
+        assert!(validate_result(AiTaskKind::Document, &json!({"wrong": []})).is_err());
+        assert!(validate_result(
+            AiTaskKind::Table,
+            &json!({"rows": 200000, "cols": 100, "cells": []})
+        )
+        .is_err());
+        assert!(validate_result(
+            AiTaskKind::Table,
+            &json!({"rows": 1, "cols": 1, "cells": [
+                {"row": 1, "col": 0, "row_span": 1, "col_span": 1, "value": "out of range"}
+            ]})
+        )
+        .is_err());
+    }
 }
