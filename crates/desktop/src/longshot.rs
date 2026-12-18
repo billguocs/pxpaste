@@ -27,6 +27,7 @@ pub struct LongshotViewState {
     pub session_id: u64,
     pub rollback_enabled: bool,
     pub auto_scrolling: bool,
+    pub saving: bool,
     pub step_in_flight: bool,
     pub consecutive_duplicates: u8,
     pub status_text: String,
@@ -48,6 +49,7 @@ impl LongshotViewState {
             session_id,
             rollback_enabled,
             auto_scrolling: false,
+            saving: false,
             step_in_flight: false,
             consecutive_duplicates: 0,
             status_text: String::new(),
@@ -55,20 +57,27 @@ impl LongshotViewState {
             total_width: initial.width,
             total_height: initial.height,
         };
-        s.apply_update(upd, initial, false);
+        s.apply_update(upd, Some(initial), false);
         s
     }
 
-    pub fn apply_update(&mut self, upd: &StitchUpdate, preview: RgbaImage, end_reached: bool) {
-        self.total_width = preview.width;
-        self.total_height = preview.height;
-        // Downscale display preview to keep UI RAM & GPU texture size tiny even for 20,000px-tall captures.
-        let disp = downscale_rgba_fit(&preview, 640, 2400);
-        self.preview_handle = Some(iced_image::Handle::from_rgba(
-            disp.width,
-            disp.height,
-            disp.pixels,
-        ));
+    pub fn apply_update(
+        &mut self,
+        upd: &StitchUpdate,
+        preview: Option<RgbaImage>,
+        end_reached: bool,
+    ) {
+        if let Some(preview) = preview {
+            self.total_width = preview.width;
+            self.total_height = preview.height;
+            // Downscale display preview to keep UI RAM & GPU texture size tiny even for 20,000px-tall captures.
+            let disp = downscale_rgba_fit(&preview, 640, 2400);
+            self.preview_handle = Some(iced_image::Handle::from_rgba(
+                disp.width,
+                disp.height,
+                disp.pixels,
+            ));
+        }
         let suffix = if end_reached {
             tr(&self.language, "（已到达底部）", " (end reached)")
         } else {
@@ -90,11 +99,15 @@ pub fn view_longshot(state: &LongshotViewState) -> Element<'_, LongshotMessage> 
     let lang = &state.language;
     let header = row![
         column![
-            text(tr(lang, "长截图拼接器", "Long Screenshot Stitcher"))
-                .size(15)
-                .style(|theme: &Theme| text::Style {
-                    color: Some(palette(matches!(theme, Theme::Light)).text_primary),
-                }),
+            text(tr(
+                lang,
+                "在选区内缓慢滚动即可拼接",
+                "Scroll slowly inside the selection to stitch"
+            ))
+            .size(15)
+            .style(|theme: &Theme| text::Style {
+                color: Some(palette(matches!(theme, Theme::Light)).text_primary),
+            }),
             text(state.status_text.as_str())
                 .size(11.5)
                 .style(|theme: &Theme| text::Style {
@@ -119,8 +132,8 @@ pub fn view_longshot(state: &LongshotViewState) -> Element<'_, LongshotMessage> 
         } else {
             text(tr(
                 lang,
-                "滚动目标窗口后按空格采帧，或点击自动滚动",
-                "Scroll target window then press Space or Auto-Scroll",
+                "在选区内缓慢滚动即可自动拼接",
+                "Scroll slowly inside the selection to stitch automatically",
             ))
             .size(13)
             .style(|theme: &Theme| text::Style {
@@ -150,7 +163,7 @@ pub fn view_longshot(state: &LongshotViewState) -> Element<'_, LongshotMessage> 
         }
     });
 
-    let can_capture = !state.auto_scrolling && !state.step_in_flight;
+    let can_capture = !state.auto_scrolling && !state.saving;
     let capture_controls = row![
         ls_btn(
             tr(lang, "采集一帧 (空格)", "Capture Frame (Space)"),

@@ -223,7 +223,11 @@ enum Message {
         result: Result<(StitchUpdate, RgbaImage), String>,
     },
     Longshot(window::Id, LongshotMessage),
-    LongshotStepFinished(window::Id, Result<(StitchUpdate, RgbaImage), String>),
+    LongshotStepFinished(
+        window::Id,
+        Result<(StitchUpdate, Option<RgbaImage>), String>,
+    ),
+    LongshotManualTick,
     LongshotAutoTick,
     LongshotSavePathPicked(String, Option<PathBuf>),
 
@@ -479,6 +483,8 @@ impl DesktopApp {
         // Longshot auto-scroll timer
         if self.auto_scrolling_longshot().is_some() {
             subs.push(time::every(Duration::from_millis(420)).map(|_| Message::LongshotAutoTick));
+        } else if self.longshot_window_id.is_some() {
+            subs.push(time::every(Duration::from_millis(150)).map(|_| Message::LongshotManualTick));
         }
 
         if self.capture_copy_feedback_at.is_some() {
@@ -4582,7 +4588,7 @@ impl DesktopApp {
                         };
                         let pos_y = region.y.clamp(
                             vb.y + 12.0,
-                            (vb.y + vb.height - win_h as f64 - 12.0).max(vb.y),
+                            (vb.y + vb.height - win_h as f64 - 12.0).max(vb.y + 12.0),
                         );
 
                         let settings = window::Settings {
@@ -4602,6 +4608,22 @@ impl DesktopApp {
                         let (frame, outline) =
                             capture_frame::CaptureFrame::open(&self.state, region, vb, None, None);
                         self.longshot_frame = Some(frame);
+                        #[cfg(windows)]
+                        let open_task = open_task.then({
+                            let state = Arc::clone(&self.state);
+                            move |id| {
+                                let state = Arc::clone(&state);
+                                window::run(id, move |win| {
+                                    if let Ok(handle) = win.window_handle() {
+                                        if let RawWindowHandle::Win32(native) = handle.as_raw() {
+                                            state
+                                                .platform
+                                                .exclude_recording_controls(native.hwnd.get());
+                                        }
+                                    }
+                                })
+                            }
+                        });
                         Task::batch([outline, open_task.discard()])
                     }
                     Err(e) => {
@@ -4618,6 +4640,14 @@ impl DesktopApp {
             Message::Longshot(win_id, lmsg) => {
                 if self.longshot_window_id != Some(win_id) {
                     return Task::none();
+                }
+                if matches!(
+                    lmsg,
+                    LongshotMessage::FinishSavePng | LongshotMessage::FinishSavePdf
+                ) {
+                    if let Some(WindowKind::Longshot(ls)) = self.windows.get_mut(&win_id) {
+                        ls.saving = true;
+                    }
                 }
                 match lmsg {
                     LongshotMessage::CaptureStep => {
@@ -4706,6 +4736,14 @@ impl DesktopApp {
                     }
                 }
             }
+            Message::LongshotManualTick => {
+                if let Some(id) = self.longshot_window_id {
+                    if self.auto_scrolling_longshot().is_none() {
+                        return self.capture_longshot_frame(id, Duration::ZERO);
+                    }
+                }
+                Task::none()
+            }
             Message::LongshotAutoTick => {
                 let Some(wid) = self.auto_scrolling_longshot() else {
                     return Task::none();
@@ -4743,7 +4781,12 @@ impl DesktopApp {
                                 if ended {
                                     ls.auto_scrolling = false;
                                 }
-                                ls.apply_update(&upd, preview, ended);
+                                if preview.is_some()
+                                    || ended
+                                    || upd.status != StitchFrameStatus::DuplicateIgnored
+                                {
+                                    ls.apply_update(&upd, preview, ended);
+                                }
                             }
                             Err(e) => {
                                 ls.auto_scrolling = false;
@@ -4766,7 +4809,15 @@ impl DesktopApp {
                 self.refresh_open_dashboard();
                 close_t
             }
-            Message::LongshotSavePathPicked(_, None) => Task::none(),
+            Message::LongshotSavePathPicked(_, None) => {
+                if let Some(WindowKind::Longshot(ls)) = self
+                    .longshot_window_id
+                    .and_then(|id| self.windows.get_mut(&id))
+                {
+                    ls.saving = false;
+                }
+                Task::none()
+            }
 
             // Recorder
             Message::StartRecordingRegion(region) => {
@@ -5224,7 +5275,7 @@ impl DesktopApp {
         let Some(WindowKind::Longshot(ls)) = self.windows.get_mut(&win_id) else {
             return Task::none();
         };
-        if ls.step_in_flight {
+        if ls.step_in_flight || ls.saving {
             return Task::none();
         }
         ls.step_in_flight = true;

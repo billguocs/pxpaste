@@ -25,7 +25,9 @@ use pxpaste_media::recorder::{
     composite_recording_overlays, export_segments, InputOverlayConfig, InputOverlayEvent,
     RecordingSegmentManifest, RecordingSegmentStore, TrimRange,
 };
-use pxpaste_media::stitch::{LongScreenshotStitcher, StitchDirection, StitchUpdate};
+use pxpaste_media::stitch::{
+    LongScreenshotStitcher, StitchDirection, StitchFrameStatus, StitchUpdate,
+};
 use pxpaste_media::{generate_encoding_preview, save_image_to_path, ExportOptions};
 use pxpaste_platform::{create_platform_backend, ClipboardPayload, PlatformPermissions};
 use uuid::Uuid;
@@ -1046,7 +1048,7 @@ pub fn scroll_long_screenshot(state: &AppState, session_id: u64, delta: i32) -> 
 pub fn capture_long_screenshot_step(
     state: &AppState,
     session_id: u64,
-) -> Result<(StitchUpdate, RgbaImage), String> {
+) -> Result<(StitchUpdate, Option<RgbaImage>), String> {
     let region = state
         .long_shot
         .lock()
@@ -1066,7 +1068,10 @@ pub fn capture_long_screenshot_step(
         .filter(|ls| ls.session_id == session_id)
         .ok_or_else(|| "long screenshot session ended".to_string())?;
     let upd = ls.stitcher.push_frame(&frame);
-    let preview = ls.stitcher.current_image().cloned().unwrap_or(frame);
+    let preview = match upd.status {
+        StitchFrameStatus::DuplicateIgnored | StitchFrameStatus::LowConfidencePreserved => None,
+        _ => ls.stitcher.current_image().cloned(),
+    };
     Ok((upd, preview))
 }
 

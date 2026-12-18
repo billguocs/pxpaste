@@ -77,7 +77,7 @@ impl LongScreenshotStitcher {
             return self.make_update(StitchFrameStatus::LowConfidencePreserved, 0.0, 0);
         }
 
-        let Some(ref canvas) = self.canvas else {
+        if self.canvas.is_none() {
             self.frame_width = frame.width;
             self.frame_height = frame.height;
             self.canvas = Some(frame.clone());
@@ -91,19 +91,20 @@ impl LongScreenshotStitcher {
         }
 
         match self.direction {
-            StitchDirection::Vertical => self.push_vertical(frame, canvas.clone()),
-            StitchDirection::Horizontal => self.push_horizontal(frame, canvas.clone()),
+            StitchDirection::Vertical => self.push_vertical(frame),
+            StitchDirection::Horizontal => self.push_horizontal(frame),
         }
     }
 
-    fn push_vertical(&mut self, frame: &RgbaImage, existing: RgbaImage) -> StitchUpdate {
+    fn push_vertical(&mut self, frame: &RgbaImage) -> StitchUpdate {
+        let existing = self.canvas.as_ref().expect("initialized canvas");
         let fw = frame.width as usize;
         let fh = frame.height as usize;
         let ch = existing.height as usize;
 
         // 1. Check if identical to current tail (duplicate frame)
         let tail_start = ch.saturating_sub(fh);
-        let dup_score = vertical_strip_similarity(&existing, tail_start, frame, 0, fh);
+        let dup_score = vertical_strip_similarity(existing, tail_start, frame, 0, fh);
         if dup_score >= 0.992 {
             return self.make_update(StitchFrameStatus::DuplicateIgnored, dup_score, 0);
         }
@@ -119,7 +120,7 @@ impl LongScreenshotStitcher {
         let mut delta = 2usize;
         while delta <= max_delta {
             let overlap = fh - delta;
-            let score = vertical_strip_similarity(&existing, ch - overlap, frame, 0, overlap);
+            let score = vertical_strip_similarity(existing, ch - overlap, frame, 0, overlap);
             if score > best_score {
                 best_score = score;
                 best_delta = delta;
@@ -131,7 +132,7 @@ impl LongScreenshotStitcher {
             let hi = (best_delta + 2).min(max_delta);
             for d in lo..=hi {
                 let overlap = fh - d;
-                let score = vertical_strip_similarity(&existing, ch - overlap, frame, 0, overlap);
+                let score = vertical_strip_similarity(existing, ch - overlap, frame, 0, overlap);
                 if score > best_score {
                     best_score = score;
                     best_delta = d;
@@ -162,7 +163,7 @@ impl LongScreenshotStitcher {
             let step = (fh / 32).clamp(2, 8);
             let mut pos = 0usize;
             while pos <= max_pos {
-                let score = vertical_strip_similarity(&existing, pos, frame, 0, fh);
+                let score = vertical_strip_similarity(existing, pos, frame, 0, fh);
                 if score > best_rb_score {
                     best_rb_score = score;
                     best_pos = Some(pos);
@@ -173,7 +174,7 @@ impl LongScreenshotStitcher {
                 let lo = p.saturating_sub(step);
                 let hi = (p + step).min(max_pos);
                 for cand in lo..=hi {
-                    let score = vertical_strip_similarity(&existing, cand, frame, 0, fh);
+                    let score = vertical_strip_similarity(existing, cand, frame, 0, fh);
                     if score > best_rb_score {
                         best_rb_score = score;
                         best_pos = Some(cand);
@@ -205,13 +206,14 @@ impl LongScreenshotStitcher {
         )
     }
 
-    fn push_horizontal(&mut self, frame: &RgbaImage, existing: RgbaImage) -> StitchUpdate {
+    fn push_horizontal(&mut self, frame: &RgbaImage) -> StitchUpdate {
+        let existing = self.canvas.as_ref().expect("initialized canvas");
         let fw = frame.width as usize;
         let fh = frame.height as usize;
         let cw = existing.width as usize;
 
         let tail_start = cw.saturating_sub(fw);
-        let dup_score = horizontal_strip_similarity(&existing, tail_start, frame, 0, fw);
+        let dup_score = horizontal_strip_similarity(existing, tail_start, frame, 0, fw);
         if dup_score >= 0.992 {
             return self.make_update(StitchFrameStatus::DuplicateIgnored, dup_score, 0);
         }
@@ -225,7 +227,7 @@ impl LongScreenshotStitcher {
         let mut delta = 2usize;
         while delta <= max_delta {
             let overlap = fw - delta;
-            let score = horizontal_strip_similarity(&existing, cw - overlap, frame, 0, overlap);
+            let score = horizontal_strip_similarity(existing, cw - overlap, frame, 0, overlap);
             if score > best_score {
                 best_score = score;
                 best_delta = delta;
@@ -237,7 +239,7 @@ impl LongScreenshotStitcher {
             let hi = (best_delta + 2).min(max_delta);
             for d in lo..=hi {
                 let overlap = fw - d;
-                let score = horizontal_strip_similarity(&existing, cw - overlap, frame, 0, overlap);
+                let score = horizontal_strip_similarity(existing, cw - overlap, frame, 0, overlap);
                 if score > best_score {
                     best_score = score;
                     best_delta = d;
@@ -272,7 +274,7 @@ impl LongScreenshotStitcher {
             let step = (fw / 32).clamp(2, 8);
             let mut pos = 0usize;
             while pos <= max_pos {
-                let score = horizontal_strip_similarity(&existing, pos, frame, 0, fw);
+                let score = horizontal_strip_similarity(existing, pos, frame, 0, fw);
                 if score > best_rb_score {
                     best_rb_score = score;
                     best_pos = Some(pos);
@@ -283,7 +285,7 @@ impl LongScreenshotStitcher {
                 let lo = p.saturating_sub(step);
                 let hi = (p + step).min(max_pos);
                 for cand in lo..=hi {
-                    let score = horizontal_strip_similarity(&existing, cand, frame, 0, fw);
+                    let score = horizontal_strip_similarity(existing, cand, frame, 0, fw);
                     if score > best_rb_score {
                         best_rb_score = score;
                         best_pos = Some(cand);
