@@ -1016,7 +1016,6 @@ impl DesktopApp {
             // The cleanup target is not a visibility cap: filter across retained history.
             .list_history(i64::MAX as usize)
             .unwrap_or_default();
-        let reg_hist = storage.list_region_history(20).unwrap_or_default();
         drop(storage);
 
         let tts_voices = self.state.platform.list_tts_voices().unwrap_or_default();
@@ -1038,7 +1037,6 @@ impl DesktopApp {
             tts_voices,
             bc_formats,
             visible_windows,
-            reg_hist,
             recoverable_recs,
             recording_active,
         );
@@ -1098,7 +1096,6 @@ impl DesktopApp {
             existing.replace_history(fresh.history);
             existing.history_thumbs.clear();
             existing.visible_windows = fresh.visible_windows;
-            existing.region_history = fresh.region_history;
             existing.recoverable_recs = fresh.recoverable_recs;
             existing.recording_active = fresh.recording_active;
             if !existing
@@ -3118,20 +3115,6 @@ impl DesktopApp {
                         Task::none()
                     }
                 }
-            }
-            DashboardMessage::RecordRegion(rid) => {
-                let bounds = self.windows.get(&win_id).and_then(|wk| match wk {
-                    WindowKind::Dashboard(d) => d
-                        .region_history
-                        .iter()
-                        .find(|r| r.id == rid)
-                        .map(|r| r.bounds),
-                    _ => None,
-                });
-                if let Some(b) = bounds {
-                    return self.update(Message::StartRecordingRegion(b));
-                }
-                Task::none()
             }
             DashboardMessage::ConfirmRecordingDelete(sid) => {
                 if let Some(WindowKind::Dashboard(d)) = self.windows.get_mut(&win_id) {
@@ -5482,21 +5465,6 @@ impl DesktopApp {
             {
                 self.dispatch_commit(CommitAction::Pin, None)
             }
-            keyboard::Key::Character("r") | keyboard::Key::Character("R")
-                if !modifiers.command() && !has_selection =>
-            {
-                let hist = self.state.storage.lock().list_region_history(1);
-                if let Ok(hist) = hist {
-                    if let Some(entry) = hist.first() {
-                        if let Some(ov) = self.active_overlay_mut() {
-                            ov.selection = Some(entry.bounds);
-                            ov.start_point =
-                                PointF64::new(entry.bounds.x + 1.0, entry.bounds.y + 1.0);
-                        }
-                    }
-                }
-                Task::none()
-            }
             keyboard::Key::Character("z") | keyboard::Key::Character("Z")
                 if modifiers.command() =>
             {
@@ -5776,11 +5744,19 @@ fn main() -> iced::Result {
         .init();
 
     let opts = parse_startup_options(&args);
+    #[cfg(windows)]
+    let ui_font = iced::Font::with_name("Microsoft YaHei UI");
+    #[cfg(target_os = "macos")]
+    let ui_font = iced::Font::with_name("PingFang SC");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let ui_font = iced::Font::DEFAULT;
+
     iced::daemon(
         move || DesktopApp::boot(opts.clone()),
         DesktopApp::update,
         DesktopApp::view,
     )
+    .default_font(ui_font)
     .title(DesktopApp::title)
     .theme(DesktopApp::theme)
     .subscription(DesktopApp::subscription)

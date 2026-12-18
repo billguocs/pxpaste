@@ -109,7 +109,7 @@ pub fn view_longshot(state: &LongshotViewState) -> Element<'_, LongshotMessage> 
                 color: Some(palette(matches!(theme, Theme::Light)).text_primary),
             }),
             text(state.status_text.as_str())
-                .size(11.5)
+                .size(12)
                 .style(|theme: &Theme| text::Style {
                     color: Some(palette(matches!(theme, Theme::Light)).text_muted),
                 }),

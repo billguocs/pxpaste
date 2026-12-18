@@ -530,7 +530,7 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
             .color(pal.accent_text)]
             .spacing(4);
             for p in paths {
-                list = list.push(text(p.as_str()).size(11.5).color(pal.text_secondary));
+                list = list.push(text(p.as_str()).size(12).color(pal.text_secondary));
             }
             let body = container(scrollable(list))
                 .padding(10)
@@ -543,7 +543,7 @@ pub fn view_pin(state: &PinViewState) -> Element<'_, PinMessage> {
             let body = container(
                 column![
                     text(tr(lang, "LaTeX 公式贴图", "LaTeX Formula Pin"))
-                        .size(11.5)
+                        .size(12)
                         .color(pal.accent_text),
                     scrollable(
                         text(latex.as_str())
@@ -902,7 +902,7 @@ fn pin_tool_btn<'a>(
     pal: UiPalette,
     msg: PinMessage,
 ) -> Element<'a, PinMessage> {
-    button(text(label.into()).size(11.5))
+    button(text(label.into()).size(12))
         .padding([3, 7])
         .on_press(msg)
         .style(move |_theme: &Theme, status| {

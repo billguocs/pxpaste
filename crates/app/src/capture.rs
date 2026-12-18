@@ -8,7 +8,7 @@ use pxpaste_core::compositor::composite_document;
 use pxpaste_core::document::{CaptureMetrics, CaptureSession, ImageDocument, RgbaImage};
 use pxpaste_core::geometry::{
     compose_selection_image, compose_shaped_selection_image, virtual_desktop_bounds, LogicalRect,
-    PhysicalRect, PointF64, RegionHistoryEntry, SelectionShape,
+    PhysicalRect, PointF64, SelectionShape,
 };
 use pxpaste_core::pin::{HistoryEntry, PinItem};
 use pxpaste_core::settings::ExportFormat;
@@ -263,23 +263,6 @@ pub fn commit_capture_operation(
         .ok_or_else(|| "selection does not intersect any monitor".to_string())?;
         (composed.0, composed.1, session.previous_foreground_window)
     };
-
-    // Record Selection Region History separately from Capture Content History (M3)
-    let _ = state
-        .storage
-        .lock()
-        .add_region_history(&RegionHistoryEntry {
-            id: Uuid::new_v4().to_string(),
-            bounds: mapping.logical_selection,
-            label: format!(
-                "{}×{} @ ({}, {})",
-                mapping.logical_selection.width.round() as i32,
-                mapping.logical_selection.height.round() as i32,
-                mapping.logical_selection.x.round() as i32,
-                mapping.logical_selection.y.round() as i32
-            ),
-            created_at: Utc::now(),
-        });
 
     let width = source_img.width;
     let height = source_img.height;

@@ -314,7 +314,7 @@ fn rec_btn<'a>(
     primary: bool,
     msg: RecorderMessage,
 ) -> Element<'a, RecorderMessage> {
-    button(text(label).size(12.5))
+    button(text(label).size(13))
         .padding([6, 12])
         .on_press(msg)
         .style(move |theme: &Theme, status| {

@@ -545,14 +545,6 @@ pub fn compose_shaped_selection_image(
     Some((img, mapping))
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RegionHistoryEntry {
-    pub id: String,
-    pub bounds: LogicalRect,
-    pub label: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-}
-
 /// Samples a pixel color at a global logical desktop coordinate from frozen snapshots.
 pub fn sample_pixel_at_logical_point(
     snapshots: &[MonitorSnapshot],

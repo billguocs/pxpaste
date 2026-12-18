@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::annotation::AnnotationObject;
 use crate::document::{ImageDocument, RgbaImage};
-use crate::geometry::{LogicalRect, RegionHistoryEntry};
+use crate::geometry::LogicalRect;
 use crate::pin::{HistoryEntry, PinContent, PinGroup, PinItem, DEFAULT_GROUP_ID};
 use crate::settings::AppSettings;
 use crate::{CoreError, CoreResult};
@@ -129,16 +129,6 @@ impl Storage {
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
                     value_json TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS region_history (
-                    id TEXT PRIMARY KEY,
-                    x REAL NOT NULL,
-                    y REAL NOT NULL,
-                    width REAL NOT NULL,
-                    height REAL NOT NULL,
-                    label TEXT NOT NULL,
-                    created_at TEXT NOT NULL
                 );
                 "#,
             )
@@ -797,67 +787,6 @@ impl Storage {
         Ok(deleted)
     }
 
-    pub fn add_region_history(&self, entry: &RegionHistoryEntry) -> CoreResult<()> {
-        self.conn
-            .execute(
-                r#"
-                INSERT INTO region_history (id, x, y, width, height, label, created_at)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                "#,
-                params![
-                    entry.id,
-                    entry.bounds.x,
-                    entry.bounds.y,
-                    entry.bounds.width,
-                    entry.bounds.height,
-                    entry.label,
-                    entry.created_at.to_rfc3339(),
-                ],
-            )
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(())
-    }
-
-    pub fn list_region_history(&self, limit: usize) -> CoreResult<Vec<RegionHistoryEntry>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                r#"
-                SELECT id, x, y, width, height, label, created_at
-                FROM region_history
-                ORDER BY created_at DESC
-                LIMIT ?1
-                "#,
-            )
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![limit as i64], |r| {
-                let created_str: String = r.get(6)?;
-                let created_at = DateTime::parse_from_rfc3339(&created_str)
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now());
-                Ok(RegionHistoryEntry {
-                    id: r.get(0)?,
-                    bounds: LogicalRect::new(r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?),
-                    label: r.get(5)?,
-                    created_at,
-                })
-            })
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|e| CoreError::Storage(e.to_string()))?);
-        }
-        Ok(out)
-    }
-
-    pub fn clear_region_history(&self) -> CoreResult<()> {
-        self.conn
-            .execute("DELETE FROM region_history", [])
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(())
-    }
-
     pub fn load_settings(&self) -> CoreResult<AppSettings> {
         let json: Option<String> = self
             .conn
@@ -1242,19 +1171,6 @@ mod tests {
         let reloaded = storage.load_document(&doc.id).unwrap();
         assert_eq!(reloaded.source.width, 16);
         assert_eq!(reloaded.source.height, 12);
-
-        // Verify separate region history persistence
-        storage
-            .add_region_history(&RegionHistoryEntry {
-                id: "reg-1".into(),
-                bounds: LogicalRect::new(10.0, 20.0, 300.0, 200.0),
-                label: "300x200".into(),
-                created_at: Utc::now(),
-            })
-            .unwrap();
-        let regions = storage.list_region_history(10).unwrap();
-        assert_eq!(regions.len(), 1);
-        assert_eq!(regions[0].bounds.width, 300.0);
 
         let _ = fs::remove_dir_all(&dir);
     }
